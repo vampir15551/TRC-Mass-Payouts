@@ -203,5 +203,16 @@ def create_app() -> FastAPI:
         log.error("[ERROR] %s | %s", exc.code, exc.message)
         return JSONResponse(status_code=500, content={"error": exc.message, "code": exc.code})
 
+    @app.exception_handler(Exception)
+    def handle_unexpected(request: Request, exc: Exception):
+        # Last-resort net: the caller gets clean JSON instead of a raw 500
+        # body. The traceback still lands in the service log via uvicorn.
+        log.error("[ERROR] UNHANDLED %s on %s: %s",
+                  type(exc).__name__, request.url.path, exc)
+        return JSONResponse(
+            status_code=500,
+            content={"error": "Internal error — see the service log", "code": "INTERNAL_ERROR"},
+        )
+
     app.include_router(router)
     return app

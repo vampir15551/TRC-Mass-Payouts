@@ -316,9 +316,15 @@ def balance(request: Request, _: str = Depends(verify_api_key)):
     client_ip = client_address(request)
     log.info("[BALANCE] Request from %s", client_ip)
 
-    trx = tron.get_trx_balance()
-    usdt = tron.get_usdt_balance()
-    res = tron.get_resource_summary()
+    try:
+        trx = tron.get_trx_balance()
+        usdt = tron.get_usdt_balance()
+        res = tron.get_resource_summary()
+    except Exception as exc:
+        # A clean error beats an ASGI traceback: typical causes are a bad
+        # TRONGRID_API_KEY (401), rate limits, or the node being down.
+        log.error("[BALANCE] RPC failed: %s: %s", type(exc).__name__, exc)
+        raise PayoutError(f"TRON RPC failed: {exc}", code="RPC_FAILED")
 
     log.info(
         "[BALANCE] address=%s TRX=%s USDT=%s energy=%d bw_free=%d bw_paid=%d staked=%d",

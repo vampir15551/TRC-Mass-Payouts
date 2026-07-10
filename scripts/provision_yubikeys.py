@@ -134,7 +134,7 @@ def provision_one(card, index: int, count: int, priv: bytes, pub_point: bytes,
     and its retry counter is reset. new_admin — a new Admin PIN, or None
     to keep the current one.
     """
-    from app.openpgp_card import UIF_NAMES, CardError
+    from app.openpgp_card import UIF_NAMES, UIF_OFF, CardError
 
     print(f"\n── YubiKey {index}/{count} ──")
     try:
@@ -188,11 +188,12 @@ def provision_one(card, index: int, count: int, priv: bytes, pub_point: bytes,
     back = card.read_signature_pubkey()
     if back != pub_point:
         die(f"card {index}: the public key does not match the imported one — do NOT use this card")
-    _verify_signs(card, user_pin, pub_point, index)
+    _verify_signs(card, user_pin, pub_point, index, touch_needed=(touch_mode != UIF_OFF))
     print(f"  ✓ YubiKey {index} ready.")
 
 
-def _verify_signs(card, user_pin: str, pub_point: bytes, index: int) -> None:
+def _verify_signs(card, user_pin: str, pub_point: bytes, index: int,
+                  touch_needed: bool = True) -> None:
     """Test signature on the card -> must recover to our address."""
     from hashlib import sha256
 
@@ -201,7 +202,10 @@ def _verify_signs(card, user_pin: str, pub_point: bytes, index: int) -> None:
     from app.signers import build_recoverable_signature, split_rs
 
     card.verify_sign_pin(user_pin)
-    print(f"  Touch YubiKey {index} for a test signature...")
+    if touch_needed:
+        print(f"  Touch YubiKey {index} for a test signature...")
+    else:
+        print("  Making a test signature (no touch needed)...")
     digest = sha256(b"provision-selftest").digest()
     raw = card.sign_hash(digest)
     r, s = split_rs(raw)

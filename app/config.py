@@ -209,6 +209,25 @@ def validate_config() -> None:
             f"FEE_LIMIT_SAFETY_MULT must be >= 1.0, got: {FEE_LIMIT_SAFETY_MULT}"
         )
 
+    # A value starting with '#' means an inline comment was parsed as the
+    # value: python-dotenv keeps the comment when the value before it is
+    # empty (KEY=   # comment). Catch the silent poison with a clear error.
+    for name, value in (
+        ("AUTH_TOKEN", AUTH_TOKEN),
+        ("TRONGRID_API_KEY", TRONGRID_API_KEY),
+        ("USDT_CONTRACT", USDT_CONTRACT),
+        ("OP_VAULT", OP_VAULT),
+        ("OP_ITEM", OP_ITEM),
+        ("AUDIT_LOG_FILE", AUDIT_LOG_FILE),
+        ("IDEMPOTENCY_DB_PATH", IDEMPOTENCY_DB_PATH),
+        ("PRIVATE_KEY_FILE", PRIVATE_KEY_FILE),
+    ):
+        if value.lstrip().startswith("#"):
+            errors.append(
+                f"{name} parsed as a comment ({value[:40]!r}) — in .env, keep "
+                "comments on their own line, not after an empty value"
+            )
+
     if errors:
         for e in errors:
             print(f"CONFIG ERROR: {e}", file=sys.stderr)

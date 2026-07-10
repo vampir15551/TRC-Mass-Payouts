@@ -222,3 +222,21 @@ class TestEnergyPriceTTL:
         )
         # No prior cached value → must use the configured fallback.
         assert client.energy_price_sun() == TRON_ENERGY_PRICE_SUN_FALLBACK
+
+
+class TestUnactivatedWallet:
+    def test_trx_balance_of_unactivated_wallet_is_zero(self):
+        """A fresh wallet does not exist on-chain until first funded —
+        /balance must report zero, not blow up with AddressNotFound."""
+        from decimal import Decimal
+        from unittest.mock import MagicMock
+
+        from tronpy.exceptions import AddressNotFound
+
+        from app.tron_client import TronClient
+
+        tc = TronClient()
+        tc.client = MagicMock()
+        tc.address = "TTestAddress1234567890123456789012"
+        tc.client.get_account_balance.side_effect = AddressNotFound("account not found on-chain")
+        assert tc.get_trx_balance() == Decimal(0)

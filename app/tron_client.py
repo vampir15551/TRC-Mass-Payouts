@@ -8,6 +8,7 @@ from decimal import Decimal
 
 from tronpy import Tron
 from tronpy.abi import trx_abi
+from tronpy.exceptions import AddressNotFound
 from tronpy.providers import HTTPProvider
 
 from app.config import (
@@ -170,10 +171,15 @@ class TronClient:
     # -- queries -------------------------------------------------------------
 
     def get_trx_balance(self) -> Decimal:
-        return _with_retry(
-            lambda: self.client.get_account_balance(self.address),
-            "get_trx_balance",
-        )
+        try:
+            return _with_retry(
+                lambda: self.client.get_account_balance(self.address),
+                "get_trx_balance",
+            )
+        except AddressNotFound:
+            # A brand-new wallet that was never funded does not exist
+            # on-chain yet — that's a zero balance, not an error.
+            return Decimal(0)
 
     def get_usdt_balance(self) -> Decimal:
         contract = self._get_usdt_contract()

@@ -179,6 +179,7 @@ c.close()
                 .venv/bin/python scripts/provision_yubikeys.py || warn "Provisioning did not finish"
                 CARD="$(probe_card || true)"
                 [[ -n "$CARD" && "$CARD" != "EMPTY" ]] && ok "Card wallet now: $CARD"
+                TOUCH_ASKED=1  # provisioning already asked for the touch policy
             fi
         fi
         touch_now="$(.venv/bin/python -c "
@@ -189,7 +190,7 @@ c.close()
 " 2>/dev/null || true)"
         if [[ -n "$touch_now" ]]; then
             ok "Touch policy: $touch_now"
-            if [[ -n "$WIZARD" && -t 0 ]]; then
+            if [[ -n "$WIZARD" && -t 0 && -z "${TOUCH_ASKED:-}" ]]; then
                 say "How often the card demands a physical touch to sign:"
                 say "  cached = one touch covers ~15 s of signatures (default)"
                 say "  on     = a touch for EVERY transaction (strictest)"

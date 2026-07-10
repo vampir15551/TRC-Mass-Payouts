@@ -133,3 +133,15 @@ class TestVersionEndpoint:
         sha = resp.json()["git_sha"]
         # Either a 12-char short sha or "unknown" — never empty.
         assert isinstance(sha, str) and len(sha) > 0
+
+
+class TestRpcFailureHandling:
+    def test_balance_rpc_failure_returns_clean_error(self, client, auth_headers, mock_tron):
+        """A TronGrid failure (401/429/down) must yield clean JSON, not an
+        ASGI traceback — the exact bug a comment-poisoned API key caused."""
+        mock_tron.get_trx_balance.side_effect = RuntimeError("401 Client Error: Unauthorized")
+        resp = client.get("/api/v1/balance", headers=auth_headers)
+        assert resp.status_code == 500
+        body = resp.json()
+        assert body["code"] == "RPC_FAILED"
+        assert "401" in body["error"]
