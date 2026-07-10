@@ -67,6 +67,13 @@ ensure_setup() {  # refuses to continue until the project is configured
     exit 1
 }
 
+ensure_venv() {  # diagnostics commands need only the virtualenv, not .env
+    [[ -x "$PY" ]] && return 0
+    warn "No .venv virtualenv yet"
+    echo "Run: ./payouts setup" >&2
+    exit 1
+}
+
 server_pids() { pgrep -f 'python[0-9.]* -m app( |$)' || true; }
 
 status_cmd() {
@@ -143,7 +150,7 @@ dispatch() {
         run)            ensure_setup; exec ./run.sh "$@" ;;
         status)         status_cmd ;;
         signer)         ensure_setup; exec "$PY" scripts/switch_signer.py "$@" ;;
-        card)           ensure_setup; exec "$PY" scripts/card_info.py "$@" ;;
+        card)           ensure_venv; exec "$PY" scripts/card_info.py "$@" ;;
         provision)      ensure_setup; exec "$PY" scripts/provision_yubikeys.py "$@" ;;
         wallet)         ensure_setup; exec "$PY" scripts/create_wallet.py "$@" ;;
         report)         ensure_setup; exec "$PY" scripts/report.py "$@" ;;

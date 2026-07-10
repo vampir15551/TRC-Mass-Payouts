@@ -10,8 +10,11 @@ every deployment decision is yours to own.
 - The secp256k1 key lives on the YubiKey's OpenPGP applet and is
   **non-extractable** — the protocol has no command to read it back.
 - Signing requires all three: physical possession of the card, the User
-  PIN (3 wrong attempts block it; unblock needs the Admin PIN), and a
-  touch on the sensor (`UIF cached` — one touch authorises ~15 s).
+  PIN (3 wrong attempts block it; unblock needs the Admin PIN), and —
+  by default — a touch on the sensor (`cached` policy: one touch
+  authorises ~15 s; the window is fixed in the card firmware). The touch
+  policy is configurable (`./payouts card --set-touch off|cached|on`);
+  see the trade-off below.
 - The host process only ever sees 32-byte transaction hashes and
   signatures. Malware that fully compromises the machine **cannot steal
   the key** — see "What this does not protect against" below.
@@ -41,6 +44,13 @@ every deployment decision is yours to own.
   `MAX_ENERGY_BURN_TRX` / `fee_limit` bound the burn. Remove the card
   when not settling. If your amounts justify a signing device with a
   screen (what-you-see-is-what-you-sign), use one.
+  **Touch policy trade-off:** with `--set-touch off` the malware window
+  widens from the ~15 s touch windows to the whole PIN session — signing
+  is gated by possession + PIN only. Reasonable for long unattended
+  settlement batches, but then treat "card inserted + service running"
+  as an open vault: start the session for the batch, remove the card
+  immediately after. `cached` (default) is the better choice whenever
+  someone is at the keyboard anyway; `on` is the strictest.
 - **A malicious operator.** Anyone with the API token can send funds to
   any address; anyone with the card + PIN can sign anywhere.
 - **Compromised dependencies.** Dependencies are pinned via `uv.lock`;

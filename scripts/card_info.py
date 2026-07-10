@@ -1,16 +1,23 @@
 #!/usr/bin/env python
-"""Show what's on the inserted YubiKey (OpenPGP applet) without changing it.
+"""Show what's on the inserted YubiKey (OpenPGP applet).
 
 By default read-only (no PIN needed): wallet address, applet version,
-PIN retry counters, whether the signature slot is occupied.
+PIN retry counters, touch policy, whether the signature slot is occupied.
 
 With --sign-test it additionally asks for the User PIN and makes ONE test
 signature on the card, verifying that the address recovered from the
 signature matches the key's address — an end-to-end "the card really
-signs our wallet" check. Nothing is written to the card.
+signs our wallet" check.
+
+With --set-touch it changes the signing touch policy (asks the Admin
+PIN). The ~15 s cache window of "cached" is fixed in the YubiKey
+firmware; for settlements that run longer, "off" removes the touch
+requirement — signing is then gated by the card PIN and physical
+possession only (see SECURITY.md for the trade-off).
 
     ./payouts card
     ./payouts card --sign-test
+    ./payouts card --set-touch off|cached|on
 """
 from __future__ import annotations
 
@@ -29,7 +36,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--sign-test", action="store_true",
-                        help="make a test signature (asks for the User PIN, requires a touch)")
+                        help="make a test signature (asks for the User PIN, may require a touch)")
+    parser.add_argument("--set-touch", choices=("off", "on", "cached"),
+                        help="change the signing touch policy (asks the Admin PIN)")
     args = parser.parse_args()
 
     try:
@@ -37,7 +46,14 @@ def main() -> int:
     except ImportError:
         print("ERROR: pyscard is not installed — run ./payouts setup", file=sys.stderr)
         return 2
-    from app.openpgp_card import CardError, OpenPGPCard
+    from app.openpgp_card import (
+        UIF_CACHED,
+        UIF_NAMES,
+        UIF_OFF,
+        UIF_ON,
+        CardError,
+        OpenPGPCard,
+    )
 
     try:
         with OpenPGPCard() as card:
@@ -47,6 +63,28 @@ def main() -> int:
             st = card.read_pin_status()
             print(f"  User PIN tries : {st['pw1_tries_left']}   "
                   f"Admin PIN tries : {st['pw3_tries_left']}")
+            touch = card.read_touch_policy()
+            print(f"  Touch policy   : {UIF_NAMES.get(touch, hex(touch))}")
+
+            # ── Change the touch policy ──────────────────────────────────
+            if args.set_touch:
+                target = {"off": UIF_OFF, "on": UIF_ON, "cached": UIF_CACHED}[args.set_touch]
+                if touch == target:
+                    print(f"\n  Touch policy is already '{args.set_touch}' — nothing to change.")
+                    return 0
+                if touch in (0x02, 0x04):
+                    print("\n  ERROR: the current policy is 'fixed' — the card firmware "
+                          "forbids changing it.", file=sys.stderr)
+                    return 1
+                admin = getpass.getpass("\n  Admin PIN (authorises the change): ")
+                card.verify_admin_pin(admin)
+                card.set_touch_policy(target)
+                now = card.read_touch_policy()
+                print(f"  ✓ Touch policy : {UIF_NAMES.get(now, hex(now))}")
+                if target == UIF_OFF:
+                    print("    Signing now needs no touch — only the card PIN and physical")
+                    print("    possession. Remove the key right after each settlement.")
+                return 0
 
             pub = card.read_signature_pubkey_or_none()
             if pub is None:

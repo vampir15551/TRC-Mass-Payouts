@@ -124,7 +124,8 @@ def update_env(address: str) -> None:
 
 
 def provision_one(card, index: int, count: int, priv: bytes, pub_point: bytes,
-                  cur_admin: str, user_pin: str, new_admin: str | None) -> None:
+                  cur_admin: str, user_pin: str, new_admin: str | None,
+                  touch_mode: int) -> None:
     """Write the key onto one inserted card and verify it.
 
     cur_admin — the Admin PIN currently set on the card (factory 12345678
@@ -133,7 +134,7 @@ def provision_one(card, index: int, count: int, priv: bytes, pub_point: bytes,
     and its retry counter is reset. new_admin — a new Admin PIN, or None
     to keep the current one.
     """
-    from app.openpgp_card import UIF_CACHED, CardError
+    from app.openpgp_card import UIF_NAMES, CardError
 
     print(f"\n── YubiKey {index}/{count} ──")
     try:
@@ -171,8 +172,8 @@ def provision_one(card, index: int, count: int, priv: bytes, pub_point: bytes,
     card.set_pw1_valid_multiple(True)
     print("  PIN valid for the whole session (one entry covers a batch).")
 
-    card.set_touch_policy(UIF_CACHED)
-    print("  Touch: cached (one touch covers ~15 s of signatures).")
+    card.set_touch_policy(touch_mode)
+    print(f"  Touch policy: {UIF_NAMES.get(touch_mode, hex(touch_mode))}.")
 
     # The User PIN is set via the admin: the old one is not needed and its
     # retry counter resets (also heals a blocked PW1).
@@ -219,6 +220,9 @@ def main() -> int:
     parser.add_argument("--count", type=int, help="how many YubiKeys to prepare (>= 2 for production)")
     parser.add_argument("--update-env", action="store_true",
                         help="set SIGNER=yubikey in .env on success")
+    parser.add_argument("--touch", choices=("cached", "on", "off"), default="cached",
+                        help="signing touch policy (default: cached — one touch per ~15 s; "
+                             "changeable later: ./payouts card --set-touch)")
     args = parser.parse_args()
 
     # Dependencies.
@@ -230,7 +234,9 @@ def main() -> int:
         import smartcard  # noqa: F401
     except ImportError:
         die("pyscard is not installed — run ./payouts setup")
-    from app.openpgp_card import CardError, OpenPGPCard
+    from app.openpgp_card import UIF_CACHED, UIF_OFF, UIF_ON, CardError, OpenPGPCard
+
+    touch_mode = {"cached": UIF_CACHED, "on": UIF_ON, "off": UIF_OFF}[args.touch]
 
     print("── Provisioning a TRON wallet onto YubiKeys (OpenPGP secp256k1) ──")
 
@@ -290,7 +296,7 @@ def main() -> int:
                 try:
                     with OpenPGPCard() as card:
                         provision_one(card, i, count, priv, pub_point,
-                                      cur_admin, user_pin, new_admin)
+                                      cur_admin, user_pin, new_admin, touch_mode)
                     done += 1
                     break
                 except CardError as exc:

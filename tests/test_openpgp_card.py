@@ -91,6 +91,22 @@ def test_secp256k1_oid_constant():
     assert SECP256K1_OID == bytes.fromhex("2B8104000A")
 
 
+class TestTouchPolicy:
+    def test_read_touch_policy_returns_mode_byte(self, monkeypatch):
+        from app.openpgp_card import UIF_CACHED, UIF_NAMES, OpenPGPCard
+        card = OpenPGPCard.__new__(OpenPGPCard)  # no reader / connect needed
+        monkeypatch.setattr(card, "_transmit", lambda apdu: b"\x03\x20")
+        assert card.read_touch_policy() == UIF_CACHED
+        assert UIF_NAMES[UIF_CACHED] == "cached"
+
+    def test_empty_uif_response_raises(self, monkeypatch):
+        from app.openpgp_card import CardError, OpenPGPCard
+        card = OpenPGPCard.__new__(OpenPGPCard)
+        monkeypatch.setattr(card, "_transmit", lambda apdu: b"")
+        with pytest.raises(CardError):
+            card.read_touch_policy()
+
+
 class TestReadTronAddress:
     """The card's TRON address is derived from its public point — same
     result as building the wallet from the software key directly."""

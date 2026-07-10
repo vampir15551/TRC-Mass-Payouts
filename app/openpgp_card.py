@@ -46,10 +46,21 @@ _DO_PW_STATUS = 0xC4            # PW1 status byte (00 = one command, 01 = many)
 _DO_UIF_SIG = 0xD6             # user-interaction flag for signing (touch)
 _DO_AID = 0x4F
 
-# UIF (touch) policy values.
+# UIF (touch) policy values. The ~15 s cache window of UIF_CACHED is fixed
+# in the YubiKey firmware and cannot be tuned; the only knobs are these
+# modes. The "fixed" variants (0x02/0x04) can never be changed again —
+# we never set them.
 UIF_OFF = 0x00
 UIF_ON = 0x01
 UIF_CACHED = 0x03              # one touch authorises signatures for ~15s
+
+UIF_NAMES = {
+    0x00: "off",
+    0x01: "on",
+    0x02: "on (fixed, unchangeable)",
+    0x03: "cached",
+    0x04: "cached (fixed, unchangeable)",
+}
 
 # PW references for VERIFY.
 _PW1_SIGN = 0x81               # signing PIN (PSO:CDS)
@@ -324,6 +335,16 @@ class OpenPGPCard:
                 c1[:1] == bytes([_ALGO_ECDSA]) and SECP256K1_OID in c1
             )
         return info
+
+    def read_touch_policy(self) -> int:
+        """Read-only: current UIF (touch) mode for signing — GET DATA D6.
+
+        Returns the raw mode byte; UIF_NAMES maps it to a human label.
+        """
+        raw = self._transmit([0x00, 0xCA, 0x00, _DO_UIF_SIG, 0x00])
+        if not raw:
+            raise CardError("empty UIF response")
+        return raw[0]
 
     def read_signature_pubkey_or_none(self) -> bytes | None:
         """Like read_signature_pubkey() but returns None if no key is present

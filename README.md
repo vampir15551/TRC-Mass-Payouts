@@ -1,5 +1,9 @@
 # TRC-Mass-Payouts
 
+[![tests](https://github.com/vampir15551/TRC-Mass-Payouts/actions/workflows/test.yml/badge.svg)](https://github.com/vampir15551/TRC-Mass-Payouts/actions/workflows/test.yml)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![python](https://img.shields.io/badge/python-3.12-blue)](pyproject.toml)
+
 Self-hosted USDT (TRC-20) payout service with **hardware signing on a
 YubiKey**: the treasury private key lives on the card's OpenPGP applet,
 is physically non-extractable, and every transaction is authorised by a
@@ -48,7 +52,7 @@ this does NOT protect against (blind signing while the card is inserted).
 ## Quickstart (macOS)
 
 ```bash
-git clone https://github.com/<you>/TRC-Mass-Payouts && cd TRC-Mass-Payouts
+git clone https://github.com/vampir15551/TRC-Mass-Payouts && cd TRC-Mass-Payouts
 ./payouts setup     # installs Homebrew deps, uv, Python env, creates .env
 ./payouts run       # tunnel + server + optional settlement webhook
 ```
@@ -82,13 +86,29 @@ on a named volume, and reads the key from a Docker **secret file**
 
 | Mode | Key lives in | Unlock at start | Per-signature |
 |---|---|---|---|
-| `yubikey` | YubiKey 5 OpenPGP applet (non-extractable) | card PIN | touch (cached ~15 s) |
+| `yubikey` | YubiKey 5 OpenPGP applet (non-extractable) | card PIN | touch (configurable) |
 | `local` | 1Password (in process memory while running) | Touch ID / `op signin` | — |
 
 ```bash
 ./payouts signer            # show current mode + both wallet addresses
-./payouts signer yubikey    # switch (asks for confirmation if the
-./payouts signer local      #         treasury address would change)
+./payouts signer yubikey    # switch to the card
+./payouts signer local      # switch to the software key
+```
+
+Switching asks for confirmation whenever it would change the treasury
+address (i.e. the card and 1Password hold different wallets).
+
+**Touch policy.** The default is `cached`: one touch authorises ~15 s of
+signatures. That window is fixed in the YubiKey firmware and cannot be
+extended — for settlements that run longer, either touch the key again
+when it blinks, or disable the touch requirement (signing is then gated
+by the card PIN and physical possession only — trade-off in
+[SECURITY.md](SECURITY.md)):
+
+```bash
+./payouts card --set-touch off      # asks the Admin PIN
+./payouts card --set-touch cached   # back to one-touch-per-15s
+./payouts card --set-touch on       # strictest: a touch per signature
 ```
 
 ### Wallets: create or import
@@ -99,8 +119,8 @@ private key (hex), or import a BIP39 seed phrase (derived at
 reference vectors).
 
 ```bash
-./payouts wallet     --update-env   # software wallet -> 1Password
-./payouts provision  --count 2      # hardware wallet -> N YubiKeys
+./payouts wallet --update-env    # software wallet -> 1Password
+./payouts provision --count 2    # hardware wallet -> N YubiKeys
 ```
 
 Import flows display the derived address and require explicit
@@ -127,6 +147,15 @@ curl -s -X POST http://127.0.0.1:8000/api/v1/send \
   -H "X-API-Key: $AUTH_TOKEN" -H 'Content-Type: application/json' \
   -d '{"to_address":"T...", "amount":"125.5", "idempotency_key":"T...-2026-07-10"}'
 ```
+
+```json
+{"txid": "7f3a…", "from_address": "T…", "to_address": "T…",
+ "amount": "125.5", "idempotency_key": "T...-2026-07-10", "status": "broadcast"}
+```
+
+Errors come back as `{"error": "...", "code": "..."}` with a matching
+HTTP status — e.g. `400 INSUFFICIENT_BALANCE`, `400 ENERGY_TOO_EXPENSIVE`,
+`409 IDEMPOTENCY_UNRESOLVED`, `429 RATE_LIMIT_EXCEEDED`.
 
 Idempotency semantics: a repeated key returns the original `txid` with
 `status=duplicate`; if a previous process died mid-broadcast the key
@@ -168,7 +197,7 @@ every knob with comments. The important ones:
 ## Development
 
 ```bash
-uv run pytest -q             # 214 tests, no network needed
+uv run pytest -q             # no network needed
 uv run ruff check app tests
 ```
 
