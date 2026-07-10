@@ -57,8 +57,12 @@ git clone https://github.com/vampir15551/TRC-Mass-Payouts && cd TRC-Mass-Payouts
 ./payouts run       # tunnel + server + optional settlement webhook
 ```
 
-`setup` is idempotent and interactive; run it until it says everything
-is ready. Python and all dependencies are managed by
+`setup` is an interactive wizard on the first run: it asks how to sign
+(YubiKey / 1Password / key file), which network (mainnet / nile testnet),
+how to expose the API (localhost / ngrok tunnel / LAN), the API token,
+and an optional post-start webhook — and installs only the tools your
+answers need. Later runs verify silently; `--reconfigure` re-opens the
+wizard. Python and all dependencies are managed by
 [uv](https://github.com/astral-sh/uv) from the committed `uv.lock`.
 
 ### Docker (Linux server, `SIGNER=local`)
@@ -196,6 +200,7 @@ every knob with comments. The important ones:
 | `KEY_PROVIDER` | `1password` (laptop), `file` (Docker secrets), `env` (CI only) |
 | `TRON_NETWORK` | `mainnet` / `shasta` / `nile` |
 | `MAX_ENERGY_BURN_TRX` | reject transfers whose estimated burn exceeds this |
+| `TUNNEL` / `NGROK_DOMAIN` | `ngrok` = public URL via tunnel; `off` = localhost/LAN only |
 | `SETTLEMENT_WEBHOOK_URL` | optional webhook fired once the service is up |
 | `IDEMPOTENCY_DB_PATH` / `AUDIT_LOG_FILE` | durable state (keep defaults) |
 

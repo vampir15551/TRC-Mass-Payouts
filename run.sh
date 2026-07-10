@@ -123,9 +123,14 @@ trap cleanup EXIT
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM HUP
 
-# ── Start ngrok tunnel (optional) ────────────────────────────────────────────
+# ── Tunnel (per the TUNNEL choice made in ./payouts setup) ──────────────────
 NGROK_DOMAIN_VAL="$(env_or_dotenv NGROK_DOMAIN)"
-if command -v ngrok &>/dev/null; then
+TUNNEL_VAL="$(env_or_dotenv TUNNEL)"
+# Legacy .env without TUNNEL: a configured ngrok domain used to imply a tunnel.
+if [[ -z "$TUNNEL_VAL" ]]; then
+    [[ -n "$NGROK_DOMAIN_VAL" ]] && TUNNEL_VAL="ngrok" || TUNNEL_VAL="off"
+fi
+if [[ "$TUNNEL_VAL" == "ngrok" ]] && command -v ngrok &>/dev/null; then
     # Kill ngrok left over from a previous run. It holds port 4040 and (on
     # the free plan) the single agent session with our domain — a new tunnel
     # won't come up, and a half-dead process hangs the API poll. On this
@@ -177,8 +182,12 @@ if command -v ngrok &>/dev/null; then
     else
         echo "WARNING: ngrok tunnel did not come up (no authtoken?) — log: $NGROK_LOG" >&2
     fi
+elif [[ "$TUNNEL_VAL" == "ngrok" ]]; then
+    echo "ERROR: TUNNEL=ngrok but ngrok is not installed — run ./payouts setup" >&2
+    exit 1
 else
-    echo "NOTE: ngrok not installed — serving localhost only (./payouts setup to add a tunnel)"
+    HOST_VAL="$(env_or_dotenv SERVER_HOST)"
+    echo "Tunnel: off — the API listens on ${HOST_VAL:-127.0.0.1}:${PORT}"
 fi
 
 # ── Start the server (background) and wait until it actually serves ─────────

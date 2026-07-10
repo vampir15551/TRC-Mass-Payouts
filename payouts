@@ -111,8 +111,8 @@ status_cmd() {
         url="$(curl -fs --max-time 2 http://127.0.0.1:4040/api/tunnels 2>/dev/null \
               | grep -oE '"public_url":"https://[^"]+"' | head -n1 | cut -d'"' -f4 || true)"
         ok "ngrok running${url:+ -> $url}"
-    elif [[ -n "$pids" ]]; then
-        warn "ngrok not running — the API is not reachable from outside"
+    elif [[ -n "$pids" && "$(get_env TUNNEL)" == "ngrok" ]]; then
+        warn "TUNNEL=ngrok but ngrok is not running — external callers can't reach the API"
     fi
 
     if [[ "$signer" == "yubikey" ]]; then
