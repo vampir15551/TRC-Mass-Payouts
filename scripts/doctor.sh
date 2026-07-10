@@ -217,8 +217,31 @@ from app.openpgp_card import OpenPGPCard
 c = OpenPGPCard().connect()
 print(c.read_signature_pubkey()[:1].hex())
 c.close()
-" 2>/dev/null; then
+" >/dev/null 2>&1; then
         ok "YubiKey connected, signature key present on the card"
+        # Touch policy: how often the card demands a physical touch to sign.
+        touch_now="$(.venv/bin/python -c "
+from app.openpgp_card import OpenPGPCard, UIF_NAMES
+c = OpenPGPCard().connect()
+print(UIF_NAMES.get(c.read_touch_policy(), '?'))
+c.close()
+" 2>/dev/null || true)"
+        if [[ -n "$touch_now" ]]; then
+            ok "Touch policy: $touch_now"
+            if [[ -t 0 ]]; then
+                echo "    cached = one touch covers ~15 s of signatures (default)"
+                echo "    on     = a touch for EVERY transaction (strictest)"
+                echo "    off    = no touch at all (long unattended batches; PIN still required)"
+                read -r -p "    Change it? (off/on/cached, Enter = keep): " t
+                case "$t" in
+                    off|on|cached)
+                        .venv/bin/python scripts/card_info.py --set-touch "$t" \
+                            || warn "Touch policy not changed" ;;
+                    "") : ;;
+                    *) warn "Unknown value '$t' — keeping '$touch_now'" ;;
+                esac
+            fi
+        fi
     else
         warn "No provisioned card found (is the YubiKey plugged in?)"
         echo "    Diagnostics:      ./payouts card"

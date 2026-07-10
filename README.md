@@ -76,6 +76,11 @@ docker compose up -d
 curl -s -H "X-API-Key: $AUTH_TOKEN" http://127.0.0.1:8000/api/v1/balance
 ```
 
+Prebuilt images ship with releases:
+`ghcr.io/vampir15551/trc-mass-payouts` (swap `build: .` for `image:` in
+the compose file). For bare Linux with systemd, see
+[deploy/trc-mass-payouts.service](deploy/trc-mass-payouts.service).
+
 The image runs with auto-shutdown disabled (`SHUTDOWN_TIMEOUT=0`),
 publishes the port to `127.0.0.1` only (add your own TLS / reverse proxy
 for external access), keeps `data/` — the idempotency DB and audit log —

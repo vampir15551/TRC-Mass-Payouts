@@ -220,8 +220,8 @@ def main() -> int:
     parser.add_argument("--count", type=int, help="how many YubiKeys to prepare (>= 2 for production)")
     parser.add_argument("--update-env", action="store_true",
                         help="set SIGNER=yubikey in .env on success")
-    parser.add_argument("--touch", choices=("cached", "on", "off"), default="cached",
-                        help="signing touch policy (default: cached — one touch per ~15 s; "
+    parser.add_argument("--touch", choices=("cached", "on", "off"), default=None,
+                        help="signing touch policy (asked interactively if omitted; "
                              "changeable later: ./payouts card --set-touch)")
     args = parser.parse_args()
 
@@ -236,6 +236,17 @@ def main() -> int:
         die("pyscard is not installed — run ./payouts setup")
     from app.openpgp_card import UIF_CACHED, UIF_OFF, UIF_ON, CardError, OpenPGPCard
 
+    # ── Touch policy ─────────────────────────────────────────────────────
+    if args.touch is None:
+        if sys.stdin.isatty():
+            print("\nTouch policy — how often the card demands a physical touch to sign:")
+            print("  1) cached — one touch covers ~15 s of signatures (default)")
+            print("  2) on     — a touch for EVERY transaction (strictest)")
+            print("  3) off    — no touch at all (long unattended batches; PIN still required)")
+            choice = input("Choice [1]: ").strip() or "1"
+            args.touch = {"1": "cached", "2": "on", "3": "off"}.get(choice, "cached")
+        else:
+            args.touch = "cached"
     touch_mode = {"cached": UIF_CACHED, "on": UIF_ON, "off": UIF_OFF}[args.touch]
 
     print("── Provisioning a TRON wallet onto YubiKeys (OpenPGP secp256k1) ──")

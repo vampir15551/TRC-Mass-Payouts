@@ -1,0 +1,93 @@
+name: e2e-nile
+
+# Manual end-to-end run against the nile testnet: starts the real service,
+# checks balances, and sends 0.1 USDT to the wallet itself.
+#
+# Requires the repo secret NILE_PRIVATE_KEY — hex private key of a nile
+# test wallet funded with TRX (fees). If it also holds nile USDT, the run
+# exercises a real broadcast + the idempotency duplicate path; without
+# USDT it still proves the whole preflight pipeline (expects 400
+# insufficient_usdt). Optional repo variable NILE_USDT_CONTRACT overrides
+# the default nile USDT address.
+on:
+  workflow_dispatch:
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+        with:
+          enable-cache: true
+
+      - name: Install deps
+        run: uv sync --locked
+
+      - name: Run e2e against nile
+        env:
+          NILE_PRIVATE_KEY: ${{ secrets.NILE_PRIVATE_KEY }}
+          NILE_USDT_CONTRACT: ${{ vars.NILE_USDT_CONTRACT }}
+        run: |
+          set -euo pipefail
+          if [ -z "$NILE_PRIVATE_KEY" ]; then
+            echo "::error::repo secret NILE_PRIVATE_KEY is not set (funded nile test wallet)"
+            exit 1
+          fi
+          export AUTH_TOKEN="e2e-$(openssl rand -hex 16)"
+          export KEY_PROVIDER=env PRIVATE_KEY_HEX="$NILE_PRIVATE_KEY"
+          export TRON_NETWORK=nile SHUTDOWN_TIMEOUT=0
+          export USDT_CONTRACT="${NILE_USDT_CONTRACT:-TXLAQ63Xg1NAzckPwKHvzw7CSEmLMEqcdj}"
+          export AUDIT_LOG_FILE="" IDEMPOTENCY_DB_PATH=""
+
+          ADDR="$(uv run python -c "
+          import os
+          from tronpy.keys import PrivateKey
+          print(PrivateKey(bytes.fromhex(os.environ['PRIVATE_KEY_HEX'])).public_key.to_base58check_address())
+          ")"
+          echo "wallet: $ADDR"
+
+          uv run python -m app &
+          SERVER=$!
+          for i in $(seq 1 120); do
+            curl -fs --max-time 2 http://127.0.0.1:8000/api/v1/health/live >/dev/null 2>&1 && break
+            kill -0 $SERVER || { echo '::error::server died on startup'; exit 1; }
+            sleep 1
+          done
+
+          echo "== balance =="
+          curl -fs -H "X-API-Key: $AUTH_TOKEN" http://127.0.0.1:8000/api/v1/balance
+          echo
+
+          echo "== send 0.1 USDT to self =="
+          KEY="e2e-${GITHUB_RUN_ID}"
+          BODY="{\"to_address\":\"$ADDR\",\"amount\":\"0.1\",\"idempotency_key\":\"$KEY\"}"
+          CODE=$(curl -s -o /tmp/send.json -w '%{http_code}' -X POST \
+                 -H "X-API-Key: $AUTH_TOKEN" -H 'Content-Type: application/json' \
+                 -d "$BODY" http://127.0.0.1:8000/api/v1/send)
+          cat /tmp/send.json; echo; echo "HTTP $CODE"
+
+          if [ "$CODE" = "200" ]; then
+            TXID=$(uv run python -c "import json;print(json.load(open('/tmp/send.json'))['txid'])")
+            echo "broadcast OK: $TXID — checking the duplicate path"
+            CODE2=$(curl -s -o /tmp/dup.json -w '%{http_code}' -X POST \
+                    -H "X-API-Key: $AUTH_TOKEN" -H 'Content-Type: application/json' \
+                    -d "$BODY" http://127.0.0.1:8000/api/v1/send)
+            uv run python -c "
+          import json
+          d = json.load(open('/tmp/dup.json'))
+          assert d['status'] == 'duplicate' and d['txid'] == '$TXID', d
+          print('duplicate path OK:', d['txid'])
+          "
+          else
+            # Without nile USDT on the wallet the full preflight still ran.
+            uv run python -c "
+          import json
+          d = json.load(open('/tmp/send.json'))
+          assert d.get('code') == 'INSUFFICIENT_BALANCE', d
+          print('preflight pipeline OK (wallet holds no nile USDT):', d['code'])
+          "
+          fi
+
+          kill $SERVER

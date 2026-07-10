@@ -1,0 +1,44 @@
+# Example systemd unit for a bare-Linux server (SIGNER=local).
+#
+# Install sketch:
+#   sudo useradd --system --home /opt/trc-mass-payouts payouts
+#   sudo git clone https://github.com/vampir15551/TRC-Mass-Payouts /opt/trc-mass-payouts
+#   cd /opt/trc-mass-payouts && sudo -u payouts uv sync --locked --no-dev
+#   sudo install -d -o payouts -g payouts /opt/trc-mass-payouts/data
+#   sudo install -m 600 -o payouts /path/to/private_key_hex /etc/trc-mass-payouts/private_key
+#   sudo install -m 600 -o payouts /path/to/env             /etc/trc-mass-payouts/env
+#     (env file: AUTH_TOKEN=..., KEY_PROVIDER=file,
+#      PRIVATE_KEY_FILE=/etc/trc-mass-payouts/private_key, TRONGRID_API_KEY=...)
+#   sudo cp deploy/trc-mass-payouts.service /etc/systemd/system/
+#   sudo systemctl enable --now trc-mass-payouts
+#
+# YubiKey mode on bare Linux additionally needs pcscd and pyscard
+# (apt install pcscd libpcsclite-dev swig; uv pip install pyscard) and an
+# interactive PIN at start — a user service or tmux session fits better
+# than a system unit for that.
+
+[Unit]
+Description=TRC-Mass-Payouts (USDT TRC-20 payout service)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=payouts
+Group=payouts
+WorkingDirectory=/opt/trc-mass-payouts
+EnvironmentFile=/etc/trc-mass-payouts/env
+Environment=SHUTDOWN_TIMEOUT=0
+ExecStart=/opt/trc-mass-payouts/.venv/bin/python -m app
+Restart=on-failure
+RestartSec=5
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/trc-mass-payouts/data
+
+[Install]
+WantedBy=multi-user.target
