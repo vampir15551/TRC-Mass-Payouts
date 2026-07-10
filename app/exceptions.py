@@ -44,6 +44,37 @@ class TransactionFailed(PayoutError):
         super().__init__(f"Transaction failed: {reason}", code="TX_FAILED")
 
 
+class AmbiguousBroadcast(PayoutError):
+    """The signed transaction was broadcast but the node's answer was lost
+    (timeout / connection reset / 5xx). The tx MAY already be on-chain, so
+    the caller must NOT blindly retry — reconcile on tronscan first.
+
+    Carries the known txid (tronpy computes it before broadcast) so the
+    operator can look it up directly.
+    """
+
+    def __init__(self, reason: str, txid: str = ""):
+        self.txid = txid
+        super().__init__(
+            f"Broadcast outcome unknown (tx may be on-chain): {reason}",
+            code="BROADCAST_UNKNOWN",
+        )
+
+
+class SelfSend(PayoutError):
+    """The recipient equals the treasury wallet — a no-op that only burns
+    energy. Almost always a client misconfiguration (from-address pasted
+    into the to-field)."""
+
+    def __init__(self, address: str):
+        self.address = address
+        super().__init__(
+            "Refusing to send to the treasury's own address (self-send "
+            "burns fees for a no-op)",
+            code="SELF_SEND",
+        )
+
+
 class EnergyTooExpensive(PayoutError):
     """Raised when the on-chain energy estimate would burn more TRX than
     MAX_ENERGY_BURN_TRX allows. The operator should top up cheaper energy

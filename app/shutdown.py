@@ -7,7 +7,6 @@ import threading
 import time
 
 from app.config import SHUTDOWN_TIMEOUT
-from app.security import lock_key_store
 
 log = logging.getLogger("payouts")
 
@@ -18,20 +17,17 @@ _start_time: float = 0.0
 
 
 def _on_timeout() -> None:
-    log.warning("Inactivity timeout (%ds) — shutting down", SHUTDOWN_TIMEOUT)
-    # Import here to avoid circular import at module level
-    from app.audit import close_audit_file
-    from app.idempotency import idempotency
-    from app.tron_client import tron
-    tron.destroy()
-    # Close SQLite store (if enabled) so on-disk state is consistent even if
-    # the signal path below gets interrupted. in-memory close() is a no-op.
-    try:
-        idempotency.close()
-    except Exception as exc:
-        log.warning("Idempotency close failed: %s", exc)
-    close_audit_file()
-    lock_key_store()
+    idle_since = time.strftime("%H:%M:%S", time.localtime(_last_activity))
+    log.warning(
+        "Inactivity timeout — no API requests since %s (%ds) — shutting down",
+        idle_since, SHUTDOWN_TIMEOUT,
+    )
+    # Only SIGNAL here. Do NOT tear down the tron client / idempotency store /
+    # signer from this Timer thread: a request may still be in flight (the
+    # timer measures idle time since the last request STARTED). SIGTERM lets
+    # uvicorn drain in-flight requests first, then run the lifespan shutdown
+    # hook, which does the teardown once, in order. Tearing down here would
+    # both race the in-flight request and double-close everything.
     os.kill(os.getpid(), signal.SIGTERM)
 
 

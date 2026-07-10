@@ -26,14 +26,16 @@ class TestWithRetry:
 
     @patch("app.tron_client.time.sleep")
     def test_retry_on_502(self, mock_sleep):
-        fn = MagicMock(side_effect=[Exception("502 Bad Gateway"), "ok"])
+        fn = MagicMock(side_effect=[
+            Exception("502 Server Error: Bad Gateway for url: x"), "ok",
+        ])
         result = _with_retry(fn, "test")
         assert result == "ok"
         assert fn.call_count == 2
 
     @patch("app.tron_client.time.sleep")
     def test_gives_up_after_max_retries(self, mock_sleep):
-        fn = MagicMock(side_effect=Exception("503 Service Unavailable"))
+        fn = MagicMock(side_effect=Exception("503 Server Error: Service Unavailable for url: x"))
         with pytest.raises(Exception, match="503"):
             _with_retry(fn, "test")
         assert fn.call_count == MAX_RETRIES
@@ -47,7 +49,7 @@ class TestWithRetry:
     @patch("app.tron_client.time.sleep")
     def test_backoff_increases(self, mock_sleep):
         fn = MagicMock(side_effect=[
-            Exception("429"), Exception("429"), "ok",
+            Exception("429 Too Many Requests"), Exception("429 Too Many Requests"), "ok",
         ])
         _with_retry(fn, "test")
         calls = [c.args[0] for c in mock_sleep.call_args_list]
@@ -69,8 +71,17 @@ class TestTransientErrorDetection:
         assert _is_transient_error(Exception("429 Too Many Requests")) is True
 
     def test_5xx_is_transient(self):
+        # Real requests.HTTPError messages: "<code> Server Error: <reason> ..."
         for code in ("500", "502", "503", "504"):
-            assert _is_transient_error(Exception(f"{code} oops")) is True
+            assert _is_transient_error(
+                Exception(f"{code} Server Error: oops for url: x")
+            ) is True
+
+    def test_bare_status_in_content_is_not_transient(self):
+        # A digit sequence in an address/amount must NOT trigger a retry
+        # (the whole point of matching the HTTP-error shape, not any "500").
+        assert _is_transient_error(Exception("amount 1500 exceeds cap")) is False
+        assert _is_transient_error(ValueError("bad address T500...")) is False
 
     def test_timeout_class_name_is_transient(self):
         class ReadTimeout(Exception):

@@ -51,3 +51,26 @@ class TestClientAddress:
         req.client = None
         req.headers = {"X-Forwarded-For": "should-be-ignored"}
         assert net.client_address(req) == "unknown"
+
+
+class TestXffRightParse:
+    def _req(self, peer, xff):
+        from unittest.mock import MagicMock
+        r = MagicMock()
+        r.client.host = peer
+        r.headers = {"X-Forwarded-For": xff} if xff is not None else {}
+        return r
+
+    def test_leftmost_spoof_is_ignored(self, monkeypatch):
+        import app.net as net
+        monkeypatch.setattr(net, "TRUSTED_PROXIES", ("10.0.0.1",))
+        # Attacker prepends a fake IP; the real peer (appended by the proxy)
+        # is the rightmost non-trusted hop.
+        req = self._req("10.0.0.1", "1.2.3.4, 203.0.113.9")
+        assert net.client_address(req) == "203.0.113.9"
+
+    def test_untrusted_peer_ignores_xff(self, monkeypatch):
+        import app.net as net
+        monkeypatch.setattr(net, "TRUSTED_PROXIES", ("10.0.0.1",))
+        req = self._req("8.8.8.8", "1.2.3.4")
+        assert net.client_address(req) == "8.8.8.8"

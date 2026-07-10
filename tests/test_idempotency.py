@@ -44,7 +44,7 @@ class TestIdempotencyStoreBasic:
         store = IdempotencyStore()
         store.reserve("k1")
         with pytest.raises(ValueError):
-            store.commit("k1", "__PENDING__")
+            store.commit("k1", "pending")  # the internal status sentinel
 
     def test_different_keys_independent(self):
         store = IdempotencyStore()
@@ -214,3 +214,40 @@ class TestIdempotencyIntegration:
         assert resp2.status_code == 200
         assert resp2.json()["status"] == "broadcast"
         assert resp2.json()["txid"] == "retry-txid"
+
+
+class TestMarkUnknownAndFingerprint:
+    def test_mark_unknown_blocks_retry(self):
+        store = IdempotencyStore()
+        assert store.reserve("k") is None
+        store.mark_unknown("k")
+        from app.idempotency import UnresolvedIdempotency
+        with pytest.raises(UnresolvedIdempotency):
+            store.reserve("k")
+
+    def test_mark_unknown_only_affects_pending(self):
+        store = IdempotencyStore()
+        store.reserve("k")
+        store.commit("k", "realtxid")
+        store.mark_unknown("k")  # committed -> must stay committed
+        assert store.reserve("k") == "realtxid"
+
+    def test_release_after_mark_unknown_is_noop(self):
+        # The route's blanket release() must NOT undo a mark_unknown.
+        store = IdempotencyStore()
+        store.reserve("k")
+        store.mark_unknown("k")
+        store.release("k")
+        from app.idempotency import UnresolvedIdempotency
+        with pytest.raises(UnresolvedIdempotency):
+            store.reserve("k")
+
+    def test_fingerprint_mismatch_rejected(self):
+        store = IdempotencyStore()
+        store.reserve("k", "addrA:100")
+        store.commit("k", "tx")
+        from app.idempotency import IdempotencyKeyReuse
+        with pytest.raises(IdempotencyKeyReuse):
+            store.reserve("k", "addrB:200")
+        # Same fingerprint returns the txid as a normal duplicate.
+        assert store.reserve("k", "addrA:100") == "tx"

@@ -74,7 +74,18 @@ ensure_venv() {  # diagnostics commands need only the virtualenv, not .env
     exit 1
 }
 
-server_pids() { pgrep -f 'python[0-9.]* -m app( |$)' || true; }
+# The running server's PID, from the pidfile run.sh writes — NOT a
+# command-line grep (macOS re-execs `python -m app` as "Python", so a match
+# both misses our server and could hit an unrelated project's `python -m app`).
+server_pids() {
+    local pf="data/server.pid" pid
+    [[ -f "$pf" ]] || return 0
+    pid="$(cat "$pf" 2>/dev/null || true)"
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null \
+       && ps -p "$pid" -o command= 2>/dev/null | grep -q -- '-m app'; then
+        printf '%s' "$pid"
+    fi
+}
 
 status_cmd() {
     local signer network pids port url token
@@ -128,17 +139,25 @@ status_cmd() {
         token="$(get_env AUTH_TOKEN)"
         if [[ -n "$token" ]]; then
             echo "── Wallet ──"
-            curl -fs --max-time 25 -H "X-API-Key: $token" \
-                 "http://127.0.0.1:${port}/api/v1/balance" 2>/dev/null \
-                | "$PY" - <<'PYEOF' || warn "could not fetch balances (service still starting?)"
+            # Write to a temp file, then pass it as argv: a heredoc on the
+            # python side would otherwise take over stdin and discard the
+            # curl pipe (json.load(stdin) would read the program text at EOF).
+            local baljson; baljson="$(mktemp -t baljson.XXXXXX)"
+            if curl -fs --max-time 25 -H "X-API-Key: $token" \
+                    -o "$baljson" "http://127.0.0.1:${port}/api/v1/balance" 2>/dev/null; then
+                "$PY" - "$baljson" <<'PYEOF' || warn "balance response unreadable"
 import json, sys
 from decimal import Decimal
-d = json.load(sys.stdin)
+d = json.load(open(sys.argv[1], encoding="utf-8"))
 trx, usdt = Decimal(d["trx"]), Decimal(d["usdt"])
 n = int(trx / Decimal(13))  # ~13 TRX per transfer, priced for a cold recipient
 print(f"  {d['address']}")
 print(f"  USDT {usdt:.2f} | TRX {trx:.2f} (enough for ~{n} transfers)")
 PYEOF
+            else
+                warn "could not fetch balances (service still starting?)"
+            fi
+            rm -f "$baljson"
         fi
     fi
 }

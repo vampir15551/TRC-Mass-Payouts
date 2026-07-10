@@ -25,12 +25,16 @@ if [[ ! -x "$PYTHON" ]]; then
     exit 1
 fi
 
-# Helper: read VAR from .env (an existing env var wins).
+# Helper: read VAR from .env (an existing env var wins). Strips inline
+# comments and surrounding quotes so it agrees with doctor.sh's get_env and
+# python-dotenv — otherwise a hand-edited "TUNNEL=ngrok  # note" would be
+# read as the literal "ngrok  # note".
 env_or_dotenv() {
     local name="$1" val
     val="${!name:-}"
     if [[ -z "$val" && -f .env ]]; then
-        val="$(grep -E "^${name}=" .env | tail -n1 | cut -d= -f2- | tr -d '"' | tr -d "'" || true)"
+        val="$(grep -E "^${name}=" .env | tail -n1 | cut -d= -f2- \
+               | sed -e 's/[[:space:]]*#.*$//' -e "s/^['\"]//" -e "s/['\"]$//" -e 's/[[:space:]]*$//' || true)"
     fi
     printf '%s' "$val"
 }
@@ -57,7 +61,9 @@ if [[ "$SIGNER_VAL" == "yubikey" ]]; then
         echo "ERROR: no PIN entered" >&2
         exit 1
     fi
-    export YUBIKEY_PIN
+    # Deliberately NOT `export`ed: a shell-wide export would leak the PIN
+    # into ngrok's environment (readable via `ps -E` for the session). We
+    # pass it only to the python server child, at launch, below.
     echo "YubiKey: PIN accepted (the key never leaves the card; touch when signing)"
 else
     if ! command -v op &>/dev/null; then
@@ -83,12 +89,23 @@ PORT="${PORT:-8000}"
 # Typical case — Ctrl+Z: it does NOT stop the service, it freezes it together
 # with ngrok; the port stays busy and the next start fails. (Stop the service
 # with Ctrl+C.) A frozen process ignores TERM, so after a pause we KILL it.
-STALE_PIDS="$(pgrep -f 'python[0-9.]* -m app( |$)' || true)"
-if [[ -n "$STALE_PIDS" ]]; then
-    echo "Found a server from a previous run (pid: ${STALE_PIDS//$'\n'/ }) — stopping it..."
-    kill $STALE_PIDS 2>/dev/null || true
-    sleep 1
-    kill -9 $STALE_PIDS 2>/dev/null || true
+#
+# We identify the stale server by a PID FILE we wrote last run — NOT by
+# grepping command lines: on macOS `python -m app` re-execs as "Python", so a
+# command-line match both misses our own server and risks killing an unrelated
+# `python -m app` from another project. The extra `-m app` check guards the
+# rare case where our PID was recycled by a different process.
+PIDFILE="data/server.pid"
+if [[ -f "$PIDFILE" ]]; then
+    STALE_PID="$(cat "$PIDFILE" 2>/dev/null || true)"
+    rm -f "$PIDFILE"
+    if [[ -n "$STALE_PID" ]] && kill -0 "$STALE_PID" 2>/dev/null \
+       && ps -p "$STALE_PID" -o command= 2>/dev/null | grep -q -- '-m app'; then
+        echo "Found a server from a previous run (pid $STALE_PID) — stopping it..."
+        kill "$STALE_PID" 2>/dev/null || true
+        sleep 1
+        kill -9 "$STALE_PID" 2>/dev/null || true
+    fi
 fi
 
 # ── Cleanup on exit ──────────────────────────────────────────────────────────
@@ -109,6 +126,8 @@ cleanup() {
     [[ -n "$SERVER_PID" ]] && wait "$SERVER_PID" 2>/dev/null || true
     [[ -n "$NGROK_PID" ]] && wait "$NGROK_PID" 2>/dev/null || true
     [[ -n "$NGROK_LOG" ]] && rm -f "$NGROK_LOG"
+    rm -f "$PIDFILE" 2>/dev/null || true
+    [[ -n "${NGROK_PIDFILE:-}" ]] && rm -f "$NGROK_PIDFILE" 2>/dev/null || true
     # Session summary — after the server stopped (audit already flushed).
     if [[ -n "$SERVER_STARTED" ]]; then
         report_args=(--since "$SESSION_START")
@@ -131,18 +150,26 @@ if [[ -z "$TUNNEL_VAL" ]]; then
     [[ -n "$NGROK_DOMAIN_VAL" ]] && TUNNEL_VAL="ngrok" || TUNNEL_VAL="off"
 fi
 if [[ "$TUNNEL_VAL" == "ngrok" ]] && command -v ngrok &>/dev/null; then
-    # Kill ngrok left over from a previous run. It holds port 4040 and (on
-    # the free plan) the single agent session with our domain — a new tunnel
-    # won't come up, and a half-dead process hangs the API poll. On this
-    # machine ngrok exists only for the payout service, so killing is safe.
-    if pgrep -x ngrok >/dev/null 2>&1; then
-        echo "Found ngrok from a previous run — stopping it..."
-        pkill -x ngrok 2>/dev/null || true
-        for _ in $(seq 1 10); do
-            pgrep -x ngrok >/dev/null 2>&1 || break
-            sleep 0.5
-        done
-        pkill -9 -x ngrok 2>/dev/null || true
+    # Kill an ngrok WE started on a previous run (identified by a pidfile,
+    # not a global `pkill -x ngrok` which would also tear down an unrelated
+    # tunnel the user is running for something else). A leftover ours holds
+    # port 4040 and, on the free plan, the single agent session, so a new
+    # tunnel won't come up until it's gone. The pidfile survives a crash
+    # (cleanup removes it on a clean exit), which is exactly when we need it.
+    NGROK_PIDFILE="data/ngrok.pid"
+    if [[ -f "$NGROK_PIDFILE" ]]; then
+        OLD_NGROK="$(cat "$NGROK_PIDFILE" 2>/dev/null || true)"
+        rm -f "$NGROK_PIDFILE"
+        if [[ -n "$OLD_NGROK" ]] && kill -0 "$OLD_NGROK" 2>/dev/null \
+           && ps -p "$OLD_NGROK" -o command= 2>/dev/null | grep -qi ngrok; then
+            echo "Found our ngrok from a previous run (pid $OLD_NGROK) — stopping it..."
+            kill "$OLD_NGROK" 2>/dev/null || true
+            for _ in $(seq 1 10); do
+                kill -0 "$OLD_NGROK" 2>/dev/null || break
+                sleep 0.5
+            done
+            kill -9 "$OLD_NGROK" 2>/dev/null || true
+        fi
     fi
 
     NGROK_LOG="$(mktemp -t ngrok.XXXXXX.log)"
@@ -150,6 +177,7 @@ if [[ "$TUNNEL_VAL" == "ngrok" ]] && command -v ngrok &>/dev/null; then
     [[ -n "$NGROK_DOMAIN_VAL" ]] && ngrok_args+=(--domain="$NGROK_DOMAIN_VAL")
     ngrok "${ngrok_args[@]}" >"$NGROK_LOG" 2>&1 &
     NGROK_PID=$!
+    echo "$NGROK_PID" > "$NGROK_PIDFILE"
 
     echo "Starting ngrok tunnel for http://localhost:${PORT} ..."
     NGROK_URL=""
@@ -192,9 +220,13 @@ fi
 
 # ── Start the server (background) and wait until it actually serves ─────────
 echo "Starting the USDT TRC-20 payout service..."
-"$PYTHON" -m app "$@" &
+# YUBIKEY_PIN (if set) is passed ONLY to this child via an env-assignment
+# prefix — it never enters the shell environment or ngrok's. The var is
+# unset in the local branch, so the prefix is a harmless empty assignment.
+YUBIKEY_PIN="${YUBIKEY_PIN:-}" "$PYTHON" -m app "$@" &
 SERVER_PID=$!
 SERVER_STARTED=1
+echo "$SERVER_PID" > "$PIDFILE"
 
 # The startup audit-vs-chain reconciliation talks to TronGrid, so readiness
 # can take a few minutes on a slow network / many same-day transactions.

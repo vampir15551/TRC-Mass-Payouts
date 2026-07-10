@@ -12,9 +12,12 @@ def client_address(request: Request) -> str:
     By default we trust ONLY the direct peer (request.client.host) — XFF
     headers from clients can be trivially spoofed.
 
-    If the direct peer is in TRUSTED_PROXIES (configured via env), we read
-    the *first* hop from X-Forwarded-For: the leftmost address is the
-    original client per RFC 7239 / standard proxy convention.
+    If the direct peer is in TRUSTED_PROXIES, we walk X-Forwarded-For from
+    the RIGHT, skipping trusted-proxy hops, and return the first untrusted
+    address. This is the correct direction: proxies APPEND the real peer,
+    so a client-supplied "X-Forwarded-For: 1.2.3.4" ends up on the LEFT and
+    must be ignored — taking the leftmost value would let any client forge
+    its rate-limit identity and bypass the limiter entirely.
 
     Returns "unknown" only if the peer is missing entirely (extremely
     unusual — would indicate a misconfigured ASGI server).
@@ -27,6 +30,11 @@ def client_address(request: Request) -> str:
     xff = request.headers.get("X-Forwarded-For", "").strip()
     if not xff:
         return direct
-    # XFF may be "client, proxy1, proxy2" — take the leftmost (original client).
-    first = xff.split(",", 1)[0].strip()
-    return first or direct
+    # Walk right-to-left: strip our own trusted proxies, return the first
+    # hop we did NOT add. Everything left of it is client-controlled.
+    hops = [h.strip() for h in xff.split(",") if h.strip()]
+    for hop in reversed(hops):
+        if hop not in TRUSTED_PROXIES:
+            return hop
+    # All hops are trusted proxies (unusual) — fall back to the direct peer.
+    return direct

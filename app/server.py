@@ -13,13 +13,19 @@ from fastapi.responses import JSONResponse
 from app.config import RATE_LIMIT_MAX, RATE_LIMIT_WINDOW
 from app.audit import AuditWriteError
 from app.exceptions import (
+    AmbiguousBroadcast,
     EnergyTooExpensive,
     InsufficientBalance,
     InvalidAddress,
     PayoutError,
+    SelfSend,
     TransactionFailed,
 )
-from app.idempotency import IdempotencyConflict, UnresolvedIdempotency
+from app.idempotency import (
+    IdempotencyConflict,
+    IdempotencyKeyReuse,
+    UnresolvedIdempotency,
+)
 from app.net import client_address
 from app.routes import router
 from app.security import lock_key_store
@@ -40,12 +46,21 @@ class _RateLimiter:
 
     def check(self, key: str) -> bool:
         now = time.time()
+        key = key[:64]  # bound key length (a spoofed XFF can't blow up memory)
         with self._lock:
-            window = self._hits[key]
-            self._hits[key] = [t for t in window if now - t < RATE_LIMIT_WINDOW]
-            if len(self._hits[key]) >= RATE_LIMIT_MAX:
+            window = [t for t in self._hits.get(key, ()) if now - t < RATE_LIMIT_WINDOW]
+            if len(window) >= RATE_LIMIT_MAX:
+                self._hits[key] = window
                 return False
-            self._hits[key].append(now)
+            window.append(now)
+            self._hits[key] = window
+            # Opportunistic sweep so idle keys don't accumulate forever on a
+            # long-running server (entries whose newest hit aged out).
+            if len(self._hits) > 4096:
+                self._hits = {
+                    k: v for k, v in self._hits.items()
+                    if v and now - v[-1] < RATE_LIMIT_WINDOW
+                }
             return True
 
 
@@ -107,11 +122,11 @@ def create_app() -> FastAPI:
         request_id = request.headers.get("X-Request-ID", uuid.uuid4().hex[:16])
         request.state.request_id = request_id
 
-        # Don't rate-limit the health endpoints — the unauthenticated
-        # /health/live in particular is polled by run.sh and must always
-        # respond fast and cheap.
+        # Probe endpoints are neither rate-limited (run.sh polls
+        # /health/live at startup) nor counted as activity.
         path = request.url.path
-        if path not in ("/api/v1/health", "/api/v1/health/live"):
+        is_probe = path in ("/api/v1/health", "/api/v1/health/live", "/api/v1/version")
+        if not is_probe:
             client_ip = client_address(request)
             if not _limiter.check(client_ip):
                 log.warning("[RATE_LIMIT] ip=%s path=%s", client_ip, path)
@@ -121,8 +136,15 @@ def create_app() -> FastAPI:
                     headers={"X-Request-ID": request_id},
                 )
 
-        reset_timer()
         response = await call_next(request)
+
+        # Only successful, authenticated, non-probe traffic counts as
+        # activity for the idle-shutdown timer. An unauthenticated request
+        # (401/403) or a health/version poll must NOT keep the treasury key
+        # alive — the timeout bounds how long the key sits unlocked.
+        if not is_probe and response.status_code < 400:
+            reset_timer()
+
         response.headers["X-Request-ID"] = request_id
         return response
 
@@ -139,6 +161,28 @@ def create_app() -> FastAPI:
     def handle_insufficient_balance(request: Request, exc: InsufficientBalance):
         log.warning("[ERROR] %s | %s", exc.code, exc.message)
         return JSONResponse(status_code=400, content={"error": exc.message, "code": exc.code})
+
+    @app.exception_handler(SelfSend)
+    def handle_self_send(request: Request, exc: SelfSend):
+        log.warning("[ERROR] %s | %s", exc.code, exc.message)
+        return JSONResponse(status_code=400, content={"error": exc.message, "code": exc.code})
+
+    @app.exception_handler(AmbiguousBroadcast)
+    def handle_ambiguous_broadcast(request: Request, exc: AmbiguousBroadcast):
+        # The tx may be on-chain — do NOT let the client blindly retry.
+        log.error("[ERROR] %s | %s | txid=%s", exc.code, exc.message, exc.txid)
+        return JSONResponse(
+            status_code=409,
+            content={"error": exc.message, "code": exc.code, "txid": exc.txid},
+        )
+
+    @app.exception_handler(IdempotencyKeyReuse)
+    def handle_idempotency_reuse(request: Request, exc: IdempotencyKeyReuse):
+        log.warning("[ERROR] IDEMPOTENCY_KEY_REUSED | %s", exc)
+        return JSONResponse(
+            status_code=409,
+            content={"error": str(exc), "code": "IDEMPOTENCY_KEY_REUSED"},
+        )
 
     @app.exception_handler(EnergyTooExpensive)
     def handle_energy_too_expensive(request: Request, exc: EnergyTooExpensive):

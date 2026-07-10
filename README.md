@@ -164,7 +164,13 @@ curl -s -X POST http://127.0.0.1:8000/api/v1/send \
 
 Errors come back as `{"error": "...", "code": "..."}` with a matching
 HTTP status — e.g. `400 INSUFFICIENT_BALANCE`, `400 ENERGY_TOO_EXPENSIVE`,
-`409 IDEMPOTENCY_UNRESOLVED`, `429 RATE_LIMIT_EXCEEDED`.
+`400 SELF_SEND`, `409 IDEMPOTENCY_KEY_REUSED`, `429 RATE_LIMIT_EXCEEDED`.
+
+Two 409s deserve care — both mean "do NOT blindly retry, reconcile first":
+`IDEMPOTENCY_UNRESOLVED` (a prior process crashed mid-broadcast) and
+`BROADCAST_UNKNOWN` (the node's response was lost after a timeout/5xx, so
+the tx may already be on-chain). The response includes the `txid` to look
+up on tronscan before deciding whether to resend with a fresh key.
 
 Idempotency semantics: a repeated key returns the original `txid` with
 `status=duplicate`; if a previous process died mid-broadcast the key

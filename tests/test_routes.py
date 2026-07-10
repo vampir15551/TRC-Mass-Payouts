@@ -145,3 +145,63 @@ class TestRpcFailureHandling:
         body = resp.json()
         assert body["code"] == "RPC_FAILED"
         assert "401" in body["error"]
+
+
+class TestSendSafety:
+    """Money-safety regressions from the July 2026 code review."""
+
+    def _send(self, client, auth_headers, **overrides):
+        payload = {
+            "to_address": VALID_ADDRESS,
+            "amount": "100.50",
+            "idempotency_key": "safety-key",
+        }
+        payload.update(overrides)
+        return client.post("/api/v1/send", json=payload, headers=auth_headers)
+
+    def test_ambiguous_broadcast_marks_unknown_and_blocks_retry(
+        self, client, auth_headers, mock_tron
+    ):
+        """CRITICAL: a timeout after the node may have accepted the tx must
+        NOT release the key. The first request 409s; a blind retry with the
+        same key also 409s (UNKNOWN) instead of double-sending."""
+        from app.exceptions import AmbiguousBroadcast
+        mock_tron.send_usdt.side_effect = AmbiguousBroadcast("read timeout", txid="deadbeef")
+
+        r1 = self._send(client, auth_headers)
+        assert r1.status_code == 409
+        assert r1.json()["code"] == "BROADCAST_UNKNOWN"
+
+        # Retry the SAME key — must not re-broadcast; the send path is never
+        # reached again.
+        mock_tron.send_usdt.side_effect = AssertionError("must not broadcast again")
+        r2 = self._send(client, auth_headers)
+        assert r2.status_code == 409
+        assert r2.json()["code"] == "IDEMPOTENCY_UNRESOLVED"
+
+    def test_self_send_rejected_before_reserve(self, client, auth_headers, mock_tron):
+        # Treasury address is a real (valid) address in production; use one so
+        # the self-send guard fires rather than address validation.
+        mock_tron.address = VALID_ADDRESS
+        resp = self._send(client, auth_headers, to_address=VALID_ADDRESS)
+        assert resp.status_code == 400
+        assert resp.json()["code"] == "SELF_SEND"
+        mock_tron.send_usdt.assert_not_called()
+
+    def test_same_key_different_payload_rejected(self, client, auth_headers, mock_tron):
+        """A committed key reused for a DIFFERENT recipient/amount must 409,
+        not echo the old txid as if the new payment succeeded."""
+        r1 = self._send(client, auth_headers, amount="100.50")
+        assert r1.status_code == 200
+
+        r2 = self._send(client, auth_headers, amount="250.00")  # same key, new amount
+        assert r2.status_code == 409
+        assert r2.json()["code"] == "IDEMPOTENCY_KEY_REUSED"
+
+    def test_same_key_same_payload_is_duplicate(self, client, auth_headers, mock_tron):
+        r1 = self._send(client, auth_headers)
+        assert r1.status_code == 200
+        r2 = self._send(client, auth_headers)  # identical payload + key
+        assert r2.status_code == 200
+        assert r2.json()["status"] == "duplicate"
+        assert r2.json()["txid"] == r1.json()["txid"]

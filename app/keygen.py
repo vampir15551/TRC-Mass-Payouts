@@ -127,6 +127,14 @@ def interactive_key_source() -> tuple[bytearray, str]:
     if not sys.stdin.isatty():
         return generate(), "generated"
 
+    try:
+        return _interactive_key_source()
+    except EOFError:
+        # Ctrl-D at a prompt: treat as a clean cancel, not a traceback.
+        raise KeyboardInterrupt from None
+
+
+def _interactive_key_source() -> tuple[bytearray, str]:
     while True:
         print("\nKey source:")
         print("  1) generate a new key (default)")

@@ -167,7 +167,9 @@ class TestSqliteConcurrency:
 
 
 class TestFactoryFallback:
-    """If SQLite fails to open, the factory must fall back to in-memory.
+    """If SQLite fails to open, the factory must FAIL CLOSED (exit), not
+    silently degrade to in-memory — a money-mover without durable
+    idempotency would re-broadcast a redelivered batch in full.
 
     NOTE: we call _build_store() directly instead of reloading modules —
     reloading would create a new idempotency singleton, but app.routes has
@@ -175,18 +177,15 @@ class TestFactoryFallback:
     which would desynchronize the two and break later tests.
     """
 
-    def test_fallback_on_bad_path(self, monkeypatch, tmp_path):
+    def test_bad_path_fails_closed(self, monkeypatch, tmp_path):
         bad_path = tmp_path / "nonexistent_parent" / "idem.db"
 
         import app.idempotency as idem_mod
         monkeypatch.setattr(idem_mod, "IDEMPOTENCY_DB_PATH", str(bad_path))
 
-        store = idem_mod._build_store()
-        assert isinstance(store, idem_mod.IdempotencyStore)
-        # Verify it actually works
-        assert store.reserve("k") is None
-        store.commit("k", "tx")
-        assert store.peek("k") == "tx"
+        # Must exit rather than return an in-memory store.
+        with pytest.raises(SystemExit):
+            idem_mod._build_store()
 
     def test_empty_path_uses_in_memory(self, monkeypatch):
         import app.idempotency as idem_mod

@@ -72,10 +72,12 @@ def load_entries(path: Path, since: datetime) -> list[dict]:
                     continue
                 try:
                     ts = datetime.fromisoformat(entry.get("timestamp", ""))
-                except ValueError:
-                    continue
-                if ts >= since:
-                    out.append(entry)
+                    if ts.tzinfo is None:  # a naive line would break the compare
+                        ts = ts.replace(tzinfo=timezone.utc)
+                    if ts >= since:
+                        out.append(entry)
+                except (ValueError, TypeError):
+                    continue  # skip one bad line, don't crash the whole report
     except OSError as exc:
         print(f"Could not read the journal {path}: {exc}", file=sys.stderr)
         sys.exit(1)

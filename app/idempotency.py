@@ -12,13 +12,21 @@ Two implementations with identical semantics:
 
 Lifecycle of a key (shared by both implementations):
 
-    reserve(key) -> None        : key is ours; must call commit() or release()
+    reserve(key) -> None        : key is ours; must call commit(),
+                                  release(), or mark_unknown() on it
     reserve(key) -> "<txid>"    : key already committed; return as duplicate
     reserve(key) -> blocks ...  : another request in the same process is
                                   holding it; waits up to
                                   _RESERVE_WAIT_TIMEOUT then re-checks
-    reserve(key) -> raises      : IdempotencyConflict (timeout) or
-                                  UnresolvedIdempotency (recovered orphan)
+    reserve(key) -> raises      : IdempotencyConflict (timeout),
+                                  UnresolvedIdempotency (recovered orphan or
+                                  ambiguous broadcast), or IdempotencyKeyReuse
+                                  (same key, different request payload)
+
+A committed/reserved key also carries an optional ``fingerprint`` (a hash
+of the request payload). If a later reserve() presents the same key with a
+different fingerprint, it's a client bug (key reuse across distinct
+payments) and we refuse rather than echo an unrelated txid.
 """
 from __future__ import annotations
 
@@ -32,15 +40,11 @@ from app.config import IDEMPOTENCY_DB_PATH
 
 log = logging.getLogger("payouts")
 
-# Sentinel stored in place of a txid while a request is in flight.
-# Not a valid TRON txid (those are 64 hex chars), so it can never collide.
-_PENDING = "__PENDING__"
-
 # How long a concurrent request waits for an in-flight reservation to
 # commit/release before giving up.
 _RESERVE_WAIT_TIMEOUT = 60.0  # seconds
 
-# Row status values for the SQLite store.
+# Row status values (shared by both stores).
 _STATUS_PENDING = "pending"
 _STATUS_COMMITTED = "committed"
 _STATUS_UNKNOWN = "unknown"
@@ -52,8 +56,9 @@ class IdempotencyConflict(Exception):
 
 class UnresolvedIdempotency(Exception):
     """Raised when an idempotency key is in 'unknown' state — a previous
-    process crashed after reserving but before committing, and we don't
-    know whether the broadcast actually hit the chain.
+    process crashed after reserving but before committing, OR a broadcast
+    failed ambiguously (the signed tx may or may not have reached the
+    chain). Either way we don't know whether money moved.
 
     Client MUST check on-chain state (tronscan) before retrying with the
     same key. Retrying blindly risks a double-send.
@@ -63,11 +68,32 @@ class UnresolvedIdempotency(Exception):
         self.key = key
         self.created_at = created_at
         super().__init__(
-            f"Idempotency key {key!r} is in UNKNOWN state (prior process "
-            f"crashed mid-broadcast at {created_at}). Check tronscan for "
-            f"a transaction with this from_address before retrying — "
+            f"Idempotency key {key!r} is in UNKNOWN state (prior broadcast "
+            f"outcome unknown, at {created_at}). Check tronscan for a "
+            f"transaction with this from_address before retrying — "
             f"broadcasting the same key again risks a double-send."
         )
+
+
+class IdempotencyKeyReuse(Exception):
+    """Same idempotency key presented with a different request payload.
+
+    The key already committed a payment to one (recipient, amount); a new
+    request reuses it for a different one. Echoing the old txid would falsely
+    claim the new payment succeeded, so we refuse.
+    """
+
+    def __init__(self, key: str, stored: str, incoming: str):
+        self.key = key
+        super().__init__(
+            f"Idempotency key {key!r} was already used for a different "
+            f"payment. Use a fresh key per distinct (recipient, amount)."
+        )
+
+
+def _check_fingerprint(key: str, stored: str, incoming: str | None) -> None:
+    if incoming is not None and stored and stored != incoming:
+        raise IdempotencyKeyReuse(key, stored, incoming)
 
 
 # ---------------------------------------------------------------------------
@@ -76,21 +102,31 @@ class UnresolvedIdempotency(Exception):
 
 
 class IdempotencyStore:
-    """In-memory implementation. See module docstring for semantics."""
+    """In-memory implementation. See module docstring for semantics.
+
+    Each key maps to a record dict: status / txid / fingerprint / created_at.
+    """
 
     def __init__(self) -> None:
         self._cond = threading.Condition(threading.Lock())
-        self._store: dict[str, str] = {}
+        self._store: dict[str, dict] = {}
 
-    def reserve(self, key: str) -> str | None:
+    def reserve(self, key: str, fingerprint: str | None = None) -> str | None:
         with self._cond:
             while True:
-                existing = self._store.get(key)
-                if existing is None:
-                    self._store[key] = _PENDING
+                rec = self._store.get(key)
+                if rec is None:
+                    self._store[key] = {
+                        "status": _STATUS_PENDING, "txid": "",
+                        "fingerprint": fingerprint or "", "created_at": time.time(),
+                    }
                     return None
-                if existing != _PENDING:
-                    return existing
+                status = rec["status"]
+                if status == _STATUS_COMMITTED:
+                    _check_fingerprint(key, rec["fingerprint"], fingerprint)
+                    return rec["txid"]
+                if status == _STATUS_UNKNOWN:
+                    raise UnresolvedIdempotency(key, rec["created_at"])
                 got = self._cond.wait(timeout=_RESERVE_WAIT_TIMEOUT)
                 if not got:
                     raise IdempotencyConflict(
@@ -98,25 +134,42 @@ class IdempotencyStore:
                     )
 
     def commit(self, key: str, txid: str) -> None:
-        if not txid or txid == _PENDING:
+        if not txid or txid == _STATUS_PENDING:
             raise ValueError("commit requires a non-empty real txid")
         with self._cond:
-            self._store[key] = txid
+            rec = self._store.get(key) or {"fingerprint": "", "created_at": time.time()}
+            rec["status"] = _STATUS_COMMITTED
+            rec["txid"] = txid
+            self._store[key] = rec
             self._cond.notify_all()
             log.info("Idempotency key committed: %s -> %s", key, txid)
 
+    def mark_unknown(self, key: str) -> None:
+        """Flip a PENDING reservation to UNKNOWN (ambiguous broadcast).
+
+        A later reserve() on this key raises UnresolvedIdempotency, forcing
+        the operator to reconcile instead of blindly re-broadcasting.
+        """
+        with self._cond:
+            rec = self._store.get(key)
+            if rec is not None and rec["status"] == _STATUS_PENDING:
+                rec["status"] = _STATUS_UNKNOWN
+                self._cond.notify_all()
+                log.warning("Idempotency key marked UNKNOWN: %s", key)
+
     def release(self, key: str) -> None:
         with self._cond:
-            if self._store.get(key) == _PENDING:
+            rec = self._store.get(key)
+            if rec is not None and rec["status"] == _STATUS_PENDING:
                 del self._store[key]
                 self._cond.notify_all()
 
     def peek(self, key: str) -> str | None:
         with self._cond:
-            v = self._store.get(key)
-            if v is None or v == _PENDING:
+            rec = self._store.get(key)
+            if rec is None or rec["status"] != _STATUS_COMMITTED:
                 return None
-            return v
+            return rec["txid"]
 
     def count(self) -> int:
         with self._cond:
@@ -189,6 +242,13 @@ class SqliteIdempotencyStore:
             CREATE INDEX IF NOT EXISTS idx_idem_status ON idempotency(status);
             """
         )
+        # Added after v0.1.0 — migrate existing DBs in place.
+        try:
+            self._conn.execute(
+                "ALTER TABLE idempotency ADD COLUMN fingerprint TEXT NOT NULL DEFAULT ''"
+            )
+        except sqlite3.OperationalError:
+            pass  # column already exists
         self._conn.commit()
 
     def _recover_orphans(self) -> int:
@@ -225,12 +285,12 @@ class SqliteIdempotencyStore:
     def _fetch_row(self, key: str):
         assert self._conn is not None
         cur = self._conn.execute(
-            "SELECT status, txid, created_at FROM idempotency WHERE key=?",
+            "SELECT status, txid, created_at, fingerprint FROM idempotency WHERE key=?",
             (key,),
         )
         return cur.fetchone()
 
-    def reserve(self, key: str) -> str | None:
+    def reserve(self, key: str, fingerprint: str | None = None) -> str | None:
         with self._cond:
             assert self._conn is not None
             while True:
@@ -243,17 +303,18 @@ class SqliteIdempotencyStore:
                     try:
                         self._conn.execute(
                             "INSERT INTO idempotency "
-                            "(key, txid, status, process_id, created_at, updated_at) "
-                            "VALUES (?, '', ?, ?, ?, ?)",
-                            (key, _STATUS_PENDING, self._process_id, now, now),
+                            "(key, txid, status, process_id, created_at, updated_at, fingerprint) "
+                            "VALUES (?, '', ?, ?, ?, ?, ?)",
+                            (key, _STATUS_PENDING, self._process_id, now, now, fingerprint or ""),
                         )
                         self._conn.commit()
                         return None
                     except sqlite3.IntegrityError:
                         continue  # Someone else beat us — re-read.
 
-                status, txid, created_at = row
+                status, txid, created_at, stored_fp = row
                 if status == _STATUS_COMMITTED:
+                    _check_fingerprint(key, stored_fp or "", fingerprint)
                     return txid
                 if status == _STATUS_UNKNOWN:
                     raise UnresolvedIdempotency(key, created_at)
@@ -265,7 +326,7 @@ class SqliteIdempotencyStore:
                     )
 
     def commit(self, key: str, txid: str) -> None:
-        if not txid or txid == _PENDING:
+        if not txid or txid == _STATUS_PENDING:
             raise ValueError("commit requires a non-empty real txid")
         with self._cond:
             assert self._conn is not None
@@ -279,6 +340,21 @@ class SqliteIdempotencyStore:
             self._conn.commit()
             self._cond.notify_all()
             log.info("Idempotency key committed (sqlite): %s -> %s", key, txid)
+
+    def mark_unknown(self, key: str) -> None:
+        """Flip a PENDING row to UNKNOWN (ambiguous broadcast) — see the
+        in-memory store's mark_unknown for the rationale."""
+        with self._cond:
+            assert self._conn is not None
+            now = time.time()
+            cur = self._conn.execute(
+                "UPDATE idempotency SET status=?, updated_at=? WHERE key=? AND status=?",
+                (_STATUS_UNKNOWN, now, key, _STATUS_PENDING),
+            )
+            self._conn.commit()
+            if cur.rowcount > 0:
+                self._cond.notify_all()
+                log.warning("Idempotency key marked UNKNOWN (sqlite): %s", key)
 
     def release(self, key: str) -> None:
         with self._cond:
@@ -296,7 +372,7 @@ class SqliteIdempotencyStore:
             row = self._fetch_row(key)
             if row is None:
                 return None
-            status, txid, _ = row
+            status, txid, _, _ = row
             if status == _STATUS_COMMITTED:
                 return txid
             return None
@@ -340,14 +416,13 @@ class SqliteIdempotencyStore:
 def _build_store():
     """Build the idempotency store based on config.
 
-    Called once at module import. If IDEMPOTENCY_DB_PATH is set and the
-    SQLite store fails to open, we fall back to in-memory with a loud
-    warning — better to keep serving than to deadlock the entire service.
+    Called once at module import.
 
-    The in-memory default is also flagged at WARNING. Silent fallback
-    is dangerous for a money-mover: the operator could spend weeks
-    thinking idempotency survives restart when it doesn't, and any
-    retry across a restart can double-broadcast.
+    Fail-closed policy: if IDEMPOTENCY_DB_PATH is set but the SQLite store
+    cannot be opened, we EXIT rather than silently degrade to in-memory.
+    The operator explicitly asked for durable idempotency; serving a
+    money-mover without it (committed keys forgotten -> a redelivered
+    batch re-broadcasts in full) is strictly worse than being down.
     """
     if not IDEMPOTENCY_DB_PATH:
         log.warning(
@@ -361,12 +436,17 @@ def _build_store():
         log.info("Idempotency store: SQLite at %s", IDEMPOTENCY_DB_PATH)
         return store
     except Exception as exc:
+        # Do NOT fall back to in-memory: that would forget every committed
+        # key and enable mass double-payment on the next upstream retry.
+        import sys
         log.error(
-            "Failed to open SQLite idempotency store at %s: %s — "
-            "falling back to IN-MEMORY (state will NOT survive restart!)",
+            "FATAL: IDEMPOTENCY_DB_PATH=%s is set but the SQLite store could "
+            "not be opened: %s. Refusing to start without durable idempotency "
+            "(serving in-memory would risk double-payments). Fix the path/"
+            "permissions/volume and restart.",
             IDEMPOTENCY_DB_PATH, exc,
         )
-        return IdempotencyStore()
+        sys.exit(1)
 
 
 idempotency = _build_store()

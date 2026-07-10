@@ -67,7 +67,13 @@ def verify_api_key(request: Request) -> str:
         raise HTTPException(500, "AUTH_TOKEN not configured")
 
     api_key = request.headers.get("X-API-Key", "")
-    if not api_key or not hmac.compare_digest(api_key, AUTH_TOKEN):
+    # Compare as bytes: hmac.compare_digest raises TypeError on a non-ASCII
+    # str (uvicorn decodes headers as latin-1, and h11 permits bytes
+    # 0x80-0xFF in a header value), which would surface as a 500 instead of
+    # a clean 401. latin-1 round-trips every possible header byte 1:1.
+    if not api_key or not hmac.compare_digest(
+        api_key.encode("latin-1", "replace"), AUTH_TOKEN.encode("utf-8")
+    ):
         raise HTTPException(401, "Invalid or missing X-API-Key")
 
     return api_key

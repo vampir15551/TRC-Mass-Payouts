@@ -134,6 +134,8 @@ def _tlv_find(data: bytes, tag: int) -> bytes | None:
         i += 1
         # Two-byte tag when the low 5 bits of the first byte are all set.
         if (t & 0x1F) == 0x1F:
+            if i >= n:  # truncated: tag claims a 2nd byte that isn't there
+                break
             t = (t << 8) | data[i]
             i += 1
         if i >= n:
@@ -142,8 +144,12 @@ def _tlv_find(data: bytes, tag: int) -> bytes | None:
         i += 1
         if length & 0x80:
             num = length & 0x7F
+            if num == 0 or i + num > n:  # indefinite/overrun length — malformed
+                break
             length = int.from_bytes(data[i:i + num], "big")
             i += num
+        if i + length > n:  # value claims more bytes than remain
+            break
         value = data[i:i + length]
         i += length
         if t == tag:
@@ -223,19 +229,40 @@ class OpenPGPCard:
 
     # -- raw APDU ------------------------------------------------------------
 
+    # Bound the GET RESPONSE chain: real OpenPGP responses here are a few KB.
+    # A wedged reader/card that keeps answering 61xx would otherwise spin the
+    # signing thread forever while holding the card lock.
+    _MAX_GET_RESPONSE_ROUNDS = 64
+    _MAX_RESPONSE_BYTES = 65536
+
     def _transmit(self, apdu: list[int]) -> bytes:
         """Send one APDU, transparently handling 61xx (GET RESPONSE) chaining
         and 6Cxx (wrong Le) retry. Returns the response data (no SW)."""
-        data, sw1, sw2 = self._conn.transmit(apdu)
-        out = bytes(data)
-        while sw1 == 0x61:  # more data available
-            get_resp = [0x00, 0xC0, 0x00, 0x00, sw2]
-            data, sw1, sw2 = self._conn.transmit(get_resp)
-            out += bytes(data)
-        if sw1 == 0x6C:  # wrong Le — resend with the exact length
-            apdu = apdu[:-1] + [sw2]
+        try:
             data, sw1, sw2 = self._conn.transmit(apdu)
             out = bytes(data)
+            rounds = 0
+            while sw1 == 0x61:  # more data available
+                rounds += 1
+                if rounds > self._MAX_GET_RESPONSE_ROUNDS or len(out) > self._MAX_RESPONSE_BYTES:
+                    raise CardError("GET RESPONSE chain did not terminate (wedged reader/card?)")
+                get_resp = [0x00, 0xC0, 0x00, 0x00, sw2]
+                data, sw1, sw2 = self._conn.transmit(get_resp)
+                out += bytes(data)
+            if sw1 == 0x6C:  # wrong Le — resend with the exact length
+                apdu = apdu[:-1] + [sw2]
+                data, sw1, sw2 = self._conn.transmit(apdu)
+                out = bytes(data)
+        except CardError:
+            raise
+        except Exception as exc:
+            # Card removed / reader reset / scdaemon grabbed it mid-session.
+            # Surface as a clean CardError so callers (and the signer) don't
+            # see a raw pyscard exception; the session is dead — restart.
+            raise CardError(
+                f"card communication failed ({type(exc).__name__}: {exc}) — "
+                "card removed or reader reset? restart the service and re-enter the PIN"
+            ) from exc
         sw = (sw1 << 8) | sw2
         if sw != 0x9000:
             raise CardError(self._describe_sw(sw), sw)
@@ -275,6 +302,11 @@ class OpenPGPCard:
 
     def _verify(self, ref: int, pin: str) -> None:
         pin_bytes = pin.encode("utf-8")
+        # OpenPGP PWs are <= 127 bytes; reject before the length byte would
+        # overflow (len 256 -> Lc 0x00 -> a malformed APDU the card might
+        # misread). Catches e.g. a whole seed phrase pasted into the PIN.
+        if not 1 <= len(pin_bytes) <= 127:
+            raise CardError(f"PIN length {len(pin_bytes)} out of range (1..127 bytes)")
         apdu = [0x00, 0x20, 0x00, ref, len(pin_bytes)] + list(pin_bytes)
         self._transmit(apdu)
 
@@ -420,6 +452,8 @@ class OpenPGPCard:
         for the current user PIN.
         """
         pin = new_user_pin.encode("utf-8")
+        if not 1 <= len(pin) <= 127:
+            raise CardError(f"User PIN length {len(pin)} out of range (1..127 bytes)")
         apdu = [0x00, 0x2C, 0x02, _PW1_SIGN, len(pin)] + list(pin)
         self._transmit(apdu)
 
@@ -450,6 +484,8 @@ class OpenPGPCard:
 
     def _put_data(self, tag: int, value: bytes) -> None:
         # 00 DA P1 P2 Lc <value>   (single-byte DO tag -> P1=00 P2=tag)
+        if len(value) > 255:
+            raise CardError(f"PUT DATA value too long for short Lc: {len(value)} bytes")
         apdu = [0x00, 0xDA, (tag >> 8) & 0xFF, tag & 0xFF, len(value)] + list(value)
         self._transmit(apdu)
 
@@ -467,5 +503,7 @@ class OpenPGPCard:
 
     def _change_reference_data(self, ref: int, old: str, new: str) -> None:
         body = old.encode("utf-8") + new.encode("utf-8")
+        if not 1 <= len(body) <= 255:
+            raise CardError(f"CHANGE REFERENCE DATA body length {len(body)} out of range")
         apdu = [0x00, 0x24, 0x00, ref, len(body)] + list(body)
         self._transmit(apdu)

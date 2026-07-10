@@ -205,11 +205,11 @@ def test_ignores_non_send_success_events(tmp_path, monkeypatch):
     assert sc.tron.client.get_transaction_info.call_count == 0
 
 
-def test_msk_window_uses_today_midnight_msk(tmp_path, monkeypatch):
+def test_window_uses_local_midnight(tmp_path, monkeypatch):
     sc = _import_startup_check()
-    start = sc._msk_today_start_utc()
-    # Convert back to MSK and assert it's exactly midnight
-    msk = start.astimezone(_MSK)
-    assert msk.hour == 0 and msk.minute == 0 and msk.second == 0
+    start = sc._local_today_start_utc()
+    # Convert back to local time and assert it's exactly midnight
+    local = start.astimezone()
+    assert local.hour == 0 and local.minute == 0 and local.second == 0
     # And it's not after now
     assert start <= datetime.now(timezone.utc)

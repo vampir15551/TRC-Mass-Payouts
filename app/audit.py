@@ -22,6 +22,12 @@ from datetime import datetime, timezone
 from app.config import AUDIT_LOG_FILE
 
 audit_log = logging.getLogger("payouts.audit")
+# Pin to INFO so the financial trail is never filtered by the operator's
+# LOG_LEVEL: setting LOG_LEVEL=WARNING to cut noise would otherwise make this
+# logger inherit WARNING and silently drop every SEND_* record. An explicit
+# level on the logger wins over the inherited root level; records still
+# propagate to the root handler (and to pytest's caplog).
+audit_log.setLevel(logging.INFO)
 
 _seq_lock = threading.Lock()
 _seq_counter = 0

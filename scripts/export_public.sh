@@ -22,12 +22,35 @@ if [[ -e "$DEST" ]]; then
 fi
 
 mkdir -p "$DEST"
+
+# Fail closed: refuse to export anything that looks like a secret, even if
+# .gitignore somehow missed it. This is the last line of defence before a
+# public push. (.env.example is intentionally public — the pattern matches
+# only a real .env / .env.local / .env.bak, not .env.example.)
+DENY_RE='(^|/)(secrets/|\.env$|\.env\.(local|bak)|.*_private_key|.*\.pem$|data/)'
+LEAKS="$(git ls-files --cached --others --exclude-standard \
+         | grep -nE "$DENY_RE" || true)"
+if [[ -n "$LEAKS" ]]; then
+    echo "ERROR: refusing to export — these files look like secrets:" >&2
+    echo "$LEAKS" >&2
+    echo "Add them to .gitignore (or remove them) and re-run." >&2
+    rmdir "$DEST" 2>/dev/null || true
+    exit 1
+fi
+
 # Tracked + untracked-but-not-ignored files, NUL-separated for safety.
 # The [[ -e ]] filter skips index entries whose deletion isn't staged yet.
 git ls-files --cached --others --exclude-standard -z \
     | while IFS= read -r -d '' f; do [[ -e "$f" ]] && printf '%s\0' "$f"; done \
     | tar --null -T - -cf - \
     | tar -xf - -C "$DEST"
+
+# Belt and braces: scan the copied tree for a bare 64-hex private key.
+if grep -rlE '^[0-9a-fA-F]{64}$' "$DEST" 2>/dev/null | grep -q .; then
+    echo "ERROR: a file in the export contains a 64-hex key-shaped line — aborting." >&2
+    rm -rf "$DEST"
+    exit 1
+fi
 
 cd "$DEST"
 git init -q

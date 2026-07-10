@@ -28,22 +28,27 @@ red() { printf '\033[31m%s\033[0m\n' "$*"; }
 green() { printf '\033[32m%s\033[0m\n' "$*"; }
 gray() { printf '\033[90m%s\033[0m\n' "$*"; }
 
+# Private temp file (a fixed /tmp path is a symlink-clobber / cross-run hazard
+# on shared hosts); cleaned up on exit.
+BODY_FILE="$(mktemp -t smoke.XXXXXX)"
+trap 'rm -f "$BODY_FILE"' EXIT
+
 step() {
     local name="$1" url="$2" status_expected="$3"
     shift 3
     local status body
-    body="$(curl -sS -o /tmp/smoke.body -w '%{http_code}' "$url" "$@")" || {
+    body="$(curl -sS -o "$BODY_FILE" -w '%{http_code}' "$url" "$@")" || {
         red "FAIL $name — curl failed"
         exit 1
     }
     status="$body"
     if [[ "$status" != "$status_expected" ]]; then
         red "FAIL $name — got $status, want $status_expected"
-        cat /tmp/smoke.body >&2 || true
+        cat "$BODY_FILE" >&2 || true
         exit 1
     fi
     green "PASS $name ($status)"
-    gray "     $(cat /tmp/smoke.body | head -c 200)"
+    gray "     $(head -c 200 "$BODY_FILE")"
 }
 
 # Unauthenticated: must always work.

@@ -125,3 +125,15 @@ class TestReadTronAddress:
         card = OpenPGPCard.__new__(OpenPGPCard)  # no reader / connect needed
         monkeypatch.setattr(card, "read_signature_pubkey", lambda: pub_point)
         assert card.read_tron_address() == expected
+
+
+class TestTlvRobustness:
+    def test_truncated_two_byte_tag_no_indexerror(self):
+        # 0x7F sets the low-5-bits pattern -> parser reads a 2nd tag byte;
+        # a truncated buffer must return None, not raise IndexError.
+        assert _tlv_find(b"\x7f", 0x86) is None
+        assert _tlv_find(b"\x30\x02\xab\xcd\x7f", 0x86) is None
+
+    def test_length_overrun_no_indexerror(self):
+        # Length byte claims more bytes than remain.
+        assert _tlv_find(b"\x86\x7f\x01\x02", 0x86) is None

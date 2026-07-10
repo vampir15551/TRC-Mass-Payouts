@@ -21,6 +21,7 @@ from app.config import (
     USDT_DECIMALS,
     USDT_FEE_LIMIT_SUN,
 )
+from app.exceptions import AmbiguousBroadcast, PayoutError, TransactionFailed
 from app.signers import signer
 
 # Min fee_limit floor (in SUN). Even if the estimate says ~6 TRX, we never go
@@ -64,17 +65,46 @@ RETRY_DELAY = 2  # seconds
 
 
 def _is_transient_error(exc: BaseException) -> bool:
-    """Detect transient HTTP / network errors that warrant a retry."""
-    msg = str(exc)
-    if "429" in msg or "Too Many Requests" in msg:
-        return True
-    if any(c in msg for c in ("500", "502", "503", "504")):
-        return True
+    """Detect transient HTTP / network errors that warrant a retry.
+
+    Only used for READ-ONLY / pre-broadcast calls via _with_retry — never
+    on the broadcast itself (retrying a broadcast can double-spend).
+    Matching is deliberately by exception TYPE (timeout/connection) and by
+    HTTP status tokens that only appear in tronpy/requests error strings,
+    not by scanning arbitrary content (an address or amount containing
+    "500" must not trigger a retry).
+    """
     name = type(exc).__name__.lower()
     if "timeout" in name or "connection" in name:
         return True
+    msg = str(exc)
+    if "timed out" in msg.lower() or "Too Many Requests" in msg:
+        return True
+    # HTTP status tokens as they appear in requests' HTTPError message:
+    # "429 Client Error", "503 Server Error", etc.
+    for code in ("429", "500", "502", "503", "504"):
+        if f"{code} Client Error" in msg or f"{code} Server Error" in msg:
+            return True
+    return False
+
+
+def _is_ambiguous_broadcast_error(exc: BaseException) -> bool:
+    """True if a broadcast failure leaves the tx outcome UNKNOWN.
+
+    Timeouts, connection resets, and 5xx gateway errors can all happen
+    AFTER the node accepted the signed tx — the tx may be on-chain. A 4xx
+    or 429 means the gateway rejected it before the node saw it (no tx), so
+    that is NOT ambiguous and the caller may safely release/retry.
+    """
+    name = type(exc).__name__.lower()
+    if "timeout" in name or "connection" in name:
+        return True
+    msg = str(exc)
     if "timed out" in msg.lower():
         return True
+    for code in ("500", "502", "503", "504"):
+        if f"{code} Server Error" in msg:
+            return True
     return False
 
 
@@ -405,22 +435,34 @@ class TronClient:
                     for v in ret0.values()
                 )
                 energy = int(resp.get("energy_used") or 0)
-                if not reverted and energy > 0:
+                if reverted:
+                    # The node EXECUTED the call and it reverted — the real
+                    # transfer would revert too (blacklisted sender, paused
+                    # contract, balance drained since the check) and still
+                    # burn energy. Refuse rather than broadcast a guaranteed
+                    # loss that would also commit the idempotency key.
+                    msg = ((resp.get("result") or {}).get("message")) or ""
+                    raise TransactionFailed(
+                        f"pre-flight simulation reports the transfer would revert{': ' + msg if msg else ''}"
+                    )
+                if energy > 0:
                     log.info(
                         "[ESTIMATE] node simulation | energy=%d (penalty=%s) to=%s",
                         energy, resp.get("energy_penalty"), to_address,
                     )
                     return energy
                 log.warning(
-                    "[ESTIMATE] simulation unusable (reverted=%s energy=%s) — "
-                    "falling back to heuristic",
-                    reverted, resp.get("energy_used"),
+                    "[ESTIMATE] simulation returned zero energy — falling back to heuristic",
                 )
             else:
                 log.warning(
                     "[ESTIMATE] simulation rejected: %r — falling back to heuristic",
                     resp.get("result"),
                 )
+        except PayoutError:
+            # A definitive "would revert" verdict must NOT be downgraded to
+            # the heuristic — propagate it so the send is blocked.
+            raise
         except Exception as exc:
             log.warning(
                 "[ESTIMATE] simulation unavailable (%s): %s — falling back to heuristic",
@@ -449,7 +491,8 @@ class TronClient:
         price = self.energy_price_sun()
         # Decimal math because FEE_LIMIT_SAFETY_MULT is Decimal.
         sun = int(Decimal(estimated_energy) * Decimal(price) * FEE_LIMIT_SAFETY_MULT)
-        return max(_MIN_FEE_LIMIT_SUN, min(USDT_FEE_LIMIT_SUN, sun))
+        # Floor first, then the operator ceiling — the hard cap always wins.
+        return min(USDT_FEE_LIMIT_SUN, max(_MIN_FEE_LIMIT_SUN, sun))
 
     # -- destination diagnostics --------------------------------------------
 
@@ -510,7 +553,9 @@ class TronClient:
         # survives unexpected energy spikes. We pick min(estimate*1.3, ceiling).
         if fee_limit_sun is None:
             fee_limit_sun = USDT_FEE_LIMIT_SUN
-        fee_limit_sun = max(_MIN_FEE_LIMIT_SUN, min(USDT_FEE_LIMIT_SUN, fee_limit_sun))
+        # Clamp to the floor first, then cap at the operator ceiling — so a
+        # ceiling deliberately set below the floor still wins (their hard cap).
+        fee_limit_sun = min(USDT_FEE_LIMIT_SUN, max(_MIN_FEE_LIMIT_SUN, fee_limit_sun))
 
         txn = (
             contract.functions.transfer(to_address, amount_raw)
@@ -519,8 +564,19 @@ class TronClient:
             .build()
             .sign(self.priv_key)
         )
-        # NO retry on broadcast — duplicate tx = double spend
-        result = txn.broadcast()
+        # tronpy knows the txid before broadcast (it's the hash of raw_data);
+        # capture it so an ambiguous failure can still name the tx.
+        known_txid = getattr(txn, "txid", "") or ""
+        # NO retry on broadcast — duplicate tx = double spend. A timeout or
+        # 5xx here is AMBIGUOUS: the node may have accepted the tx. Surface
+        # that distinctly so the caller marks the key UNKNOWN instead of
+        # releasing it (a release would let a retry double-send).
+        try:
+            result = txn.broadcast()
+        except Exception as exc:
+            if _is_ambiguous_broadcast_error(exc):
+                raise AmbiguousBroadcast(str(exc), txid=known_txid) from exc
+            raise
 
         # Always log the raw response so post-mortem diagnostics can see exactly
         # what the node returned — including any extra fields beyond

@@ -157,6 +157,6 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except KeyboardInterrupt:
-        print("\nInterrupted.")
+    except (KeyboardInterrupt, EOFError):
+        print("\nCancelled.")
         sys.exit(130)

@@ -125,7 +125,7 @@ def update_env(address: str) -> None:
 
 def provision_one(card, index: int, count: int, priv: bytes, pub_point: bytes,
                   cur_admin: str, user_pin: str, new_admin: str | None,
-                  touch_mode: int) -> None:
+                  touch_mode: int) -> bool:
     """Write the key onto one inserted card and verify it.
 
     cur_admin — the Admin PIN currently set on the card (factory 12345678
@@ -148,7 +148,7 @@ def provision_one(card, index: int, count: int, priv: bytes, pub_point: bytes,
         print("  WARNING: this card already holds a signature key.")
         if not confirm("  Overwrite it? (the wallet on this card becomes inaccessible)"):
             print("  Skipping this card.")
-            return
+            return False
 
     # Everything below is authorised by the card's CURRENT admin PIN (PW3).
     try:
@@ -190,6 +190,7 @@ def provision_one(card, index: int, count: int, priv: bytes, pub_point: bytes,
         die(f"card {index}: the public key does not match the imported one — do NOT use this card")
     _verify_signs(card, user_pin, pub_point, index, touch_needed=(touch_mode != UIF_OFF))
     print(f"  ✓ YubiKey {index} ready.")
+    return True
 
 
 def _verify_signs(card, user_pin: str, pub_point: bytes, index: int,
@@ -296,7 +297,10 @@ def main() -> int:
     priv_raw, source_label = interactive_key_source()
     cc = CCPriv(bytes(priv_raw))
     wipe_bytearray(priv_raw)
-    priv = cc.secret
+    # Keep the scalar in a bytearray WE can zero in the finally block. (The
+    # copy coincurve holds inside `cc` can't be wiped in CPython — that's a
+    # language limit, not a leak we can close here.)
+    priv = bytearray(cc.secret)
     pub_point = cc.public_key.format(compressed=False)  # 04||X||Y
     from tronpy.keys import PublicKey
     address = PublicKey(pub_point[1:]).to_base58check_address()
@@ -310,9 +314,10 @@ def main() -> int:
             while True:  # retry the same card until it works or we give up
                 try:
                     with OpenPGPCard() as card:
-                        provision_one(card, i, count, priv, pub_point,
-                                      cur_admin, user_pin, new_admin, touch_mode)
-                    done += 1
+                        written = provision_one(card, i, count, priv, pub_point,
+                                                cur_admin, user_pin, new_admin, touch_mode)
+                    if written:
+                        done += 1
                     break
                 except CardError as exc:
                     print(f"  ! Card {i}: {exc}")
@@ -321,8 +326,10 @@ def main() -> int:
                         continue
                     break
     finally:
-        # Wipe the private key from memory as best we can.
-        priv = b"\x00" * len(priv)
+        # Zero the scalar buffer we control (the bytearray). coincurve's own
+        # internal copy inside `cc` stays until GC and cannot be zeroed in
+        # CPython — documented in RUNTIME SAFETY above.
+        wipe_bytearray(priv)
         del priv, cc
 
     print("\n" + "=" * 64)
@@ -345,6 +352,6 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except KeyboardInterrupt:
-        print("\nInterrupted.")
+    except (KeyboardInterrupt, EOFError):
+        print("\nCancelled.")
         sys.exit(130)

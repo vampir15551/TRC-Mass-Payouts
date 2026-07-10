@@ -20,5 +20,10 @@ htmlcov/
 # contain real txids and operator history.
 data/
 
+# Private key material for KEY_PROVIDER=file — must NEVER be committed.
+secrets/
+*_private_key
+*.pem
+
 # Editor / IDE / agent local state.
 .claude/

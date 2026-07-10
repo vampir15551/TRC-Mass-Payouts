@@ -1,12 +1,12 @@
 """Startup self-check: reconcile recent audit with on-chain reality.
 
 Run once at process startup, after the TronClient is ready. Reads the
-durable audit log for the current MSK day and for every SEND_SUCCESS
+durable audit log for the current local day and for every SEND_SUCCESS
 record:
 
   - verifies the txid actually landed on-chain with a SUCCESS receipt
   - flags recipient addresses that received payouts more than once in
-    the same MSK day (defence-in-depth — the idempotency key already
+    the same day (defence-in-depth — the idempotency key already
     rejects same `(wallet, day)` pairs, but two distinct keys to the
     same wallet would slip through and we want to know about that)
 
@@ -17,8 +17,8 @@ Design notes:
   - Results are surfaced both via the operational logger (stdout / SIEM)
     and a single STARTUP_CHECK audit record so the durable trail
     captures the daily reconciliation.
-  - "MSK window" is a fixed UTC+3 offset. Russia abolished DST in 2014
-    so a static offset is correct — using `zoneinfo` would be overkill.
+  - "Today" uses the machine's local timezone — the same boundary the
+    operator (and scripts/report.py) reason in.
 """
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ import json
 import logging
 import os
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from app import audit
 from app.config import AUDIT_LOG_FILE
@@ -34,15 +34,12 @@ from app.tron_client import tron
 
 log = logging.getLogger("payouts")
 
-# MSK = UTC+3, no DST. Defines the operator's "today" boundary.
-_MSK = timezone(timedelta(hours=3))
 
-
-def _msk_today_start_utc() -> datetime:
-    """Return midnight MSK *today* expressed in UTC, for window comparisons."""
-    now_msk = datetime.now(_MSK)
-    midnight_msk = now_msk.replace(hour=0, minute=0, second=0, microsecond=0)
-    return midnight_msk.astimezone(timezone.utc)
+def _local_today_start_utc() -> datetime:
+    """Return local midnight *today* expressed in UTC, for window comparisons."""
+    now_local = datetime.now().astimezone()
+    midnight_local = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+    return midnight_local.astimezone(timezone.utc)
 
 
 def _read_audit_lines(path: str) -> list[dict]:
@@ -123,7 +120,7 @@ def run_startup_check() -> None:
         )
         return
 
-    window_start = _msk_today_start_utc()
+    window_start = _local_today_start_utc()
     lines = _read_audit_lines(AUDIT_LOG_FILE)
     if not lines:
         log.info("[STARTUP_CHECK] No audit records to reconcile")
@@ -175,7 +172,7 @@ def run_startup_check() -> None:
                 addr, len(rs), txids, amounts,
             )
     else:
-        log.info("[STARTUP_CHECK] No duplicate recipients in MSK window")
+        log.info("[STARTUP_CHECK] No duplicate recipients today")
 
     # ── On-chain status verification ───────────────────────────────────
     by_status: dict[str, int] = defaultdict(int)

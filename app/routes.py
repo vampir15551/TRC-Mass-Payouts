@@ -14,11 +14,14 @@ from app.config import (
     MIN_TRX_RESERVE,
     TRON_NETWORK,
 )
+from app.config import USDT_DECIMALS
 from app.exceptions import (
+    AmbiguousBroadcast,
     EnergyTooExpensive,
     InsufficientBalance,
     InvalidAddress,
     PayoutError,
+    SelfSend,
     TransactionFailed,
 )
 from app.idempotency import idempotency
@@ -74,13 +77,24 @@ def _send_impl(req: SendRequest, request: Request) -> SendResponse:
     # never poisons the store.
     _validate_tron_address(req.to_address)
 
+    # Refuse a self-send: paying the treasury's own address is a no-op that
+    # only burns energy, and is almost always a client misconfiguration.
+    if req.to_address == tron.address:
+        raise SelfSend(req.to_address)
+
+    # Payload fingerprint: the exact on-chain effect (recipient + raw
+    # amount). Bound to the idempotency key so a reused key with a
+    # different payment is rejected instead of returning a stale txid.
+    fingerprint = f"{req.to_address}:{int(amount * (10 ** USDT_DECIMALS))}"
+
     # ── Reserve the idempotency slot atomically ──────────────────────────
     # reserve() returns:
-    #   None      → we own the slot, must commit() or release() it
+    #   None      → we own the slot, must commit()/release()/mark_unknown()
     #   "<txid>"  → already committed by an earlier request (duplicate)
     #   blocks    → another request is in flight; waits for it then returns
     #               its txid (or raises IdempotencyConflict on timeout/failure)
-    existing_txid = idempotency.reserve(req.idempotency_key)
+    #   raises    → IdempotencyKeyReuse if the same key had a different payload
+    existing_txid = idempotency.reserve(req.idempotency_key, fingerprint)
     if existing_txid is not None:
         log.warning("[SEND] DUPLICATE | key=%s txid=%s", req.idempotency_key, existing_txid)
         audit.record(
@@ -232,6 +246,29 @@ def _send_impl(req: SendRequest, request: Request) -> SendResponse:
 
         try:
             txid = tron.send_usdt(req.to_address, amount, fee_limit_sun=fee_limit_sun)
+        except AmbiguousBroadcast as exc:
+            # The signed tx may ALREADY be on-chain (timeout / 5xx after the
+            # node accepted it). Releasing would let a retry double-send, so
+            # flip the key to UNKNOWN: the next retry gets 409 and the
+            # operator reconciles on tronscan. mark_unknown moves the row off
+            # PENDING, so the outer release() below becomes a no-op.
+            idempotency.mark_unknown(req.idempotency_key)
+            log.error(
+                "[SEND] BROADCAST_UNKNOWN | %s | to=%s amount=%s txid=%s",
+                exc, req.to_address, amount, exc.txid,
+            )
+            audit.record(
+                "SEND_UNKNOWN",
+                from_address=tron.address,
+                to_address=req.to_address,
+                amount=str(amount),
+                txid=exc.txid,
+                idempotency_key=req.idempotency_key,
+                client_ip=client_ip,
+                result="broadcast_unknown",
+                details=str(exc),
+            )
+            raise
         except Exception as exc:
             elapsed = time.time() - started
             log.error(
@@ -251,13 +288,27 @@ def _send_impl(req: SendRequest, request: Request) -> SendResponse:
             raise TransactionFailed(str(exc))
 
         # ── Commit idempotency only after a successful broadcast ─────────
-        idempotency.commit(req.idempotency_key, txid)
+        try:
+            idempotency.commit(req.idempotency_key, txid)
+        except Exception as exc:
+            # The broadcast SUCCEEDED but we couldn't record the txid. A
+            # blind retry would re-send, so mark UNKNOWN (not release) and
+            # force reconciliation. The tx is real — surface it in the log.
+            idempotency.mark_unknown(req.idempotency_key)
+            log.error(
+                "[SEND] COMMIT_FAILED after successful broadcast | txid=%s key=%s: %s",
+                txid, req.idempotency_key, exc,
+            )
+            raise TransactionFailed(
+                f"broadcast succeeded (txid={txid}) but recording it failed: {exc}"
+            )
 
     except BaseException:
         # Any failure between reserve and commit must release the slot.
-        # commit() above replaces PENDING with the real txid; release() is a
-        # no-op on already-committed slots, so this is safe even on the
-        # success path if commit() somehow raised.
+        # commit() above replaces PENDING with the real txid, and
+        # mark_unknown() flips it off PENDING — release() only deletes a
+        # still-PENDING row, so it's a safe no-op on both of those paths and
+        # only cleans up genuine pre-broadcast failures.
         idempotency.release(req.idempotency_key)
         raise
 

@@ -6,6 +6,8 @@ from __future__ import annotations
 from decimal import Decimal
 from unittest.mock import MagicMock
 
+import pytest
+
 
 VALID_ADDRESS = "TNPeeaaFB7K9cmo4uQpcU32zGK8G1NYqeL"
 
@@ -215,19 +217,22 @@ class TestEstimateTransferEnergy:
         energy = c.estimate_transfer_energy(VALID_ADDRESS, Decimal("1.5"))
         assert energy == 64_285
 
-    def test_reverted_simulation_falls_back_to_heuristic(self, mock_tron):
+    def test_reverted_simulation_blocks_the_send(self, mock_tron):
+        from app.exceptions import TransactionFailed
         c = self._client_with_factor(mock_tron)
-        # Reverted call reports partial energy — must NOT be trusted.
+        # The node EXECUTED the transfer and it reverted (blacklist / paused /
+        # drained balance). Broadcasting would burn energy for a guaranteed
+        # revert AND commit the idempotency key — refuse, don't fall back to
+        # the heuristic and send anyway.
         c.client.provider.make_request = MagicMock(return_value={
             "result": {"result": True},
             "energy_used": 3_000,
             "transaction": {"ret": [{"ret": "FAILED"}]},
         })
-        energy = c.estimate_transfer_energy(
-            VALID_ADDRESS, Decimal("1"), recipient_warm=False,
-        )
-        # cold base 30_000 × (1 + 34_000/10_000) = 132_000
-        assert energy == 132_000
+        with pytest.raises(TransactionFailed):
+            c.estimate_transfer_energy(
+                VALID_ADDRESS, Decimal("1"), recipient_warm=False,
+            )
 
     def test_exception_falls_back_to_heuristic_warm(self, mock_tron):
         c = self._client_with_factor(mock_tron)

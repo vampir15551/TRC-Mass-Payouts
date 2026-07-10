@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased — hardening
+
+Money-safety and robustness fixes from a full adversarial code review.
+
+- **Double-send prevention (critical).** An ambiguous broadcast (timeout /
+  5xx after the node may have accepted the tx) no longer releases the
+  idempotency key — it's marked UNKNOWN so a retry gets 409 and the
+  operator reconciles, instead of re-sending. Same for a commit failure
+  after a successful broadcast.
+- **Fail-closed idempotency.** If `IDEMPOTENCY_DB_PATH` is set but the
+  SQLite store can't open, the service now exits instead of silently
+  degrading to in-memory (which would forget committed keys and re-send a
+  redelivered batch).
+- **Idempotency key reuse.** A key reused with a different recipient/amount
+  returns 409 `IDEMPOTENCY_KEY_REUSED` instead of echoing the old txid.
+- **Reverting transfers blocked pre-broadcast** (blacklist / paused /
+  drained balance) instead of burning energy on a guaranteed revert.
+- **Self-send rejected** (400 `SELF_SEND`).
+- **Rate-limit bypass fixed:** X-Forwarded-For is now parsed right-to-left
+  (a spoofed leftmost IP can't forge the limiter identity); rate-limiter
+  memory is bounded.
+- **Idle auto-shutdown** only counts authenticated, non-probe traffic and
+  no longer tears down mid-request (SIGTERM lets uvicorn drain first).
+- **Config poisoning caught:** a value parsed as an inline comment
+  (`KEY=  # ...`) fails validation at startup with a clear message.
+- Clean 401 on a non-ASCII API key; clean JSON on any RPC failure.
+- YubiKey: bounded APDU response loop, robust TLV parsing on malformed
+  card responses, PIN/data length validation, card-removal-mid-session
+  surfaces as a clean error.
+- Ops scripts: no secrets in the public export, `run.sh` never kills an
+  unrelated `python -m app` / ngrok, the YubiKey PIN no longer leaks into
+  ngrok's environment, `./payouts status` balance readout fixed.
+
 ## v0.1.0 — 2026-07-10
 
 Initial public release.
