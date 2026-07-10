@@ -76,8 +76,35 @@ def main() -> int:
                     print("\n  ERROR: the current policy is 'fixed' — the card firmware "
                           "forbids changing it.", file=sys.stderr)
                     return 1
-                admin = getpass.getpass("\n  Admin PIN (authorises the change): ")
-                card.verify_admin_pin(admin)
+                print("\n  The change is authorised by the OpenPGP Admin PIN (>= 8 chars,")
+                print("  factory: 12345678). NOT the 6-digit FIDO/passkeys PIN — that")
+                print("  belongs to a different applet on the same key.")
+                while True:
+                    admin = getpass.getpass("  Admin PIN (Enter = cancel): ")
+                    if not admin:
+                        print("  Cancelled — touch policy not changed.")
+                        return 1
+                    if len(admin) < 8:
+                        print(f"  That's {len(admin)} characters — the OpenPGP Admin PIN is"
+                              " always >= 8. Not sent to the card (no retry burned).")
+                        continue
+                    try:
+                        card.verify_admin_pin(admin)
+                        break
+                    except CardError as exc:
+                        if exc.sw == 0x6A80:
+                            print("  The card rejected the input as malformed — usually this"
+                                  " means a FIDO PIN was entered. No retry was burned.")
+                            continue
+                        if exc.sw is not None and (exc.sw & 0xFFF0) == 0x63C0:
+                            left = exc.sw & 0x0F
+                            print(f"  Wrong Admin PIN — {left} tries left before the admin"
+                                  " PIN locks.")
+                            if left <= 1:
+                                print("  STOP: last try. Double-check the PIN before retrying"
+                                      " (a locked admin PIN needs a full applet reset).")
+                            continue
+                        raise
                 card.set_touch_policy(target)
                 now = card.read_touch_policy()
                 print(f"  ✓ Touch policy : {UIF_NAMES.get(now, hex(now))}")

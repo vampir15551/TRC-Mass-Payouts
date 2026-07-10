@@ -169,6 +169,18 @@ c.close()
         TODO+=("Provision the YubiKey: ./payouts provision")
     elif [[ -n "$CARD" ]]; then
         ok "Card wallet: $CARD"
+        if [[ -n "$WIZARD" && -t 0 ]]; then
+            say "Use this wallet, or write a different one onto the card?"
+            say "  1) use it (default)"
+            say "  2) provision now — generate a new key or import yours (hex / seed);"
+            say "     OVERWRITES the card, its current wallet becomes unusable"
+            read -r -p "    Choice [1]: " w
+            if [[ "$w" == "2" ]]; then
+                .venv/bin/python scripts/provision_yubikeys.py || warn "Provisioning did not finish"
+                CARD="$(probe_card || true)"
+                [[ -n "$CARD" && "$CARD" != "EMPTY" ]] && ok "Card wallet now: $CARD"
+            fi
+        fi
         touch_now="$(.venv/bin/python -c "
 from app.openpgp_card import OpenPGPCard, UIF_NAMES
 c = OpenPGPCard().connect()
@@ -177,7 +189,7 @@ c.close()
 " 2>/dev/null || true)"
         if [[ -n "$touch_now" ]]; then
             ok "Touch policy: $touch_now"
-            if [[ -t 0 ]]; then
+            if [[ -n "$WIZARD" && -t 0 ]]; then
                 say "How often the card demands a physical touch to sign:"
                 say "  cached = one touch covers ~15 s of signatures (default)"
                 say "  on     = a touch for EVERY transaction (strictest)"
@@ -340,6 +352,9 @@ if [[ -n "$WIZARD" ]]; then
            warn "LAN mode: anyone on your network can call the API — the token is the only gate" ;;
         *) set_env TUNNEL off; set_env SERVER_HOST 127.0.0.1 ;;
     esac
+    cur="$(get_env SERVER_PORT)"; cur="${cur:-8000}"
+    read -r -p "    API port [$cur]: " p
+    [[ -n "$p" ]] && set_env SERVER_PORT "$p"
 fi
 TUNNEL_VAL="$(get_env TUNNEL)"; TUNNEL_VAL="${TUNNEL_VAL:-off}"
 if [[ "$TUNNEL_VAL" == "ngrok" ]]; then
@@ -399,7 +414,9 @@ echo
 echo "════════════════════════════════════════════════════════════════"
 echo "  Signing:  $SIGNER_MODE$([[ "$SIGNER_MODE" == "local" ]] && echo " ($PROVIDER)")"
 echo "  Network:  $(get_env TRON_NETWORK)"
-echo "  Exposure: $([[ "$TUNNEL_VAL" == "ngrok" ]] && echo "ngrok tunnel" || get_env SERVER_HOST)"
+port_now="$(get_env SERVER_PORT)"; port_now="${port_now:-8000}"
+host_now="$(get_env SERVER_HOST)"; host_now="${host_now:-127.0.0.1}"
+echo "  Exposure: $([[ "$TUNNEL_VAL" == "ngrok" ]] && echo "ngrok tunnel -> port $port_now" || echo "$host_now:$port_now")"
 echo "  Webhook:  $([[ -n "$(get_env SETTLEMENT_WEBHOOK_URL)" ]] && echo on || echo off)"
 echo "════════════════════════════════════════════════════════════════"
 if [[ "$FATAL" -ne 0 ]]; then
