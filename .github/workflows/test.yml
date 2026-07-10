@@ -1,0 +1,53 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Reads .python-version, installs that Python + the project deps.
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      # --locked: fail if uv.lock is out of sync with pyproject.toml.
+      - name: Install deps
+        run: uv sync --locked
+
+      - name: Lint
+        run: uv run ruff check app tests
+
+      - name: Tests
+        run: uv run pytest -q --tb=short
+
+      # Sanity: app imports cleanly with a placeholder env. Catches the
+      # silent breakage where a new module-level `import` from app/ fails
+      # but no test exercises that path.
+      - name: Import smoke
+        env:
+          AUTH_TOKEN: smoke-token-not-for-prod
+          KEY_PROVIDER: env
+          PRIVATE_KEY_HEX: "11111111111111111111111111111111111111111111111111111111111111aa"
+          AUDIT_LOG_FILE: ""
+          IDEMPOTENCY_DB_PATH: ""
+        run: |
+          uv run python -c "from app.server import create_app; create_app()"
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t trc-mass-payouts .

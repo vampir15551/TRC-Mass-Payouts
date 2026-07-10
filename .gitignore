@@ -1,0 +1,24 @@
+.env
+.env.local
+.env.bak-*
+__pycache__/
+*.pyc
+.idea/
+.vscode/
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.DS_Store
+
+# Runtime state — never commit. Live audit trail + idempotency DB
+# contain real txids and operator history.
+data/
+
+# Editor / IDE / agent local state.
+.claude/

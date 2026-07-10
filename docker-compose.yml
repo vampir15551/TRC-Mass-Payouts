@@ -1,0 +1,35 @@
+# TRC-Mass-Payouts on a Linux server (SIGNER=local).
+#
+# 1. Put the wallet's private key (hex, one line) into ./secrets/tron_private_key
+#    and chmod 600 it. Generate/derive one with: ./payouts wallet --dry-run
+# 2. export AUTH_TOKEN=...   (the key your automation sends as X-API-Key)
+# 3. docker compose up -d
+#
+# The API listens on 127.0.0.1:8000 of the host — put your own TLS/tunnel
+# in front if it must be reachable from outside.
+services:
+  payouts:
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      AUTH_TOKEN: ${AUTH_TOKEN:?set AUTH_TOKEN in the environment}
+      TRON_NETWORK: ${TRON_NETWORK:-mainnet}
+      TRONGRID_API_KEY: ${TRONGRID_API_KEY:-}
+      SIGNER: local
+      KEY_PROVIDER: file
+      PRIVATE_KEY_FILE: /run/secrets/tron_private_key
+    secrets:
+      - tron_private_key
+    volumes:
+      # Durable state: idempotency DB + audit log. Never run two instances
+      # against different volumes with the same wallet.
+      - payouts-data:/app/data
+    restart: unless-stopped
+
+secrets:
+  tron_private_key:
+    file: ./secrets/tron_private_key
+
+volumes:
+  payouts-data:

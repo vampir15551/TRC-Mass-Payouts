@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# Single entry point: ./payouts <command> [args]
+#
+# Every command is a thin wrapper around run.sh and scripts/*, so calling
+# those directly keeps working. Commands that need a configured project
+# offer to run setup first.
+set -u
+cd "$(dirname "$0")"
+
+PY=".venv/bin/python"
+GREEN=$'\033[32m'; RED=$'\033[31m'; YELLOW=$'\033[33m'; RESET=$'\033[0m'
+ok()   { echo "${GREEN}  ✓ $*${RESET}"; }
+warn() { echo "${YELLOW}  ! $*${RESET}"; }
+fail() { echo "${RED}  ✗ $*${RESET}"; }
+
+get_env() {  # get_env KEY -> value from environment or .env (quotes/comments stripped)
+    local name="$1" val
+    val="${!name:-}"
+    if [[ -z "$val" && -f .env ]]; then
+        val="$(grep -E "^${name}=" .env | tail -n1 | cut -d= -f2- \
+              | sed -e 's/[[:space:]]*#.*$//' -e "s/^['\"]//" -e "s/['\"]$//" -e 's/[[:space:]]*$//')"
+    fi
+    printf '%s' "$val"
+}
+
+usage() {
+    cat <<'EOF'
+TRC-Mass-Payouts — self-hosted USDT (TRC-20) payouts
+
+Usage: ./payouts <command> [args]
+
+  setup       install/verify the environment, idempotent (alias: doctor)
+  run         settlement session: tunnel + server + webhook (= ./run.sh)
+  status      what's running: server, tunnel, balances, key presence
+  signer      show/switch the signing mode: local <-> yubikey
+  card        YubiKey status; --sign-test for an end-to-end signing check
+  provision   wallet onto YubiKey(s): new or imported hex/seed (--count 2)
+  wallet      wallet in 1Password: new or imported hex/seed (--update-env)
+  report      payout report from the audit log (--since <ISO timestamp>)
+  settle      re-fire the settlement webhook
+  smoke       read-only checks against a running instance
+EOF
+}
+
+need_setup() {  # prints what's missing; empty = fully configured
+    [[ -x "$PY" ]] || { echo "the .venv virtualenv"; return; }
+    [[ -f .env ]]  || { echo "the .env file"; return; }
+    [[ -n "$(get_env AUTH_TOKEN)" ]] || echo "AUTH_TOKEN in .env"
+}
+
+ensure_setup() {  # refuses to continue until the project is configured
+    local missing
+    missing="$(need_setup)"
+    [[ -z "$missing" ]] && return 0
+    warn "Project is not configured: missing $missing"
+    if [[ -t 0 ]]; then
+        read -r -p "  Run setup now? [Y/n] " a
+        if [[ ! "$a" =~ ^[Nn] ]]; then
+            ./scripts/doctor.sh || exit 1
+            missing="$(need_setup)"
+            [[ -z "$missing" ]] && return 0
+            fail "Still not configured: missing $missing"
+        fi
+    else
+        echo "Run: ./payouts setup" >&2
+    fi
+    exit 1
+}
+
+server_pids() { pgrep -f 'python[0-9.]* -m app( |$)' || true; }
+
+status_cmd() {
+    local signer network pids port url token
+    signer="$(get_env SIGNER)"; signer="${signer:-local}"
+
+    echo "── Environment ──"
+    if [[ -x "$PY" ]]; then
+        ok "venv: $("$PY" -V 2>&1)"
+    else
+        fail "no .venv — ./payouts setup"
+    fi
+    if [[ -f .env ]]; then
+        network="$(get_env TRON_NETWORK)"; network="${network:-mainnet}"
+        ok ".env: SIGNER=$signer, network $network"
+        [[ -n "$(get_env AUTH_TOKEN)" ]] || warn "AUTH_TOKEN empty — ./payouts setup"
+    else
+        fail "no .env — ./payouts setup"
+    fi
+
+    echo "── Processes ──"
+    pids="$(server_pids)"
+    port="$(get_env SERVER_PORT)"; port="${port:-8000}"
+    if [[ -n "$pids" ]]; then
+        ok "server running (pid ${pids//$'\n'/ }, port $port)"
+        if curl -fs --max-time 2 "http://127.0.0.1:${port}/api/v1/health/live" >/dev/null 2>&1; then
+            ok "health/live responds"
+        else
+            warn "process exists but health/live does not respond (starting? frozen by Ctrl+Z?)"
+        fi
+    else
+        ok "server not running (normal outside a settlement) — start: ./payouts run"
+    fi
+    if pgrep -x ngrok >/dev/null 2>&1; then
+        url="$(curl -fs --max-time 2 http://127.0.0.1:4040/api/tunnels 2>/dev/null \
+              | grep -oE '"public_url":"https://[^"]+"' | head -n1 | cut -d'"' -f4 || true)"
+        ok "ngrok running${url:+ -> $url}"
+    elif [[ -n "$pids" ]]; then
+        warn "ngrok not running — the API is not reachable from outside"
+    fi
+
+    if [[ "$signer" == "yubikey" ]]; then
+        echo "── YubiKey ──"
+        if system_profiler SPUSBDataType 2>/dev/null | grep -qi yubi; then
+            ok "YubiKey plugged in (details: ./payouts card)"
+        else
+            warn "YubiKey not visible on USB — insert it before ./payouts run"
+        fi
+    fi
+
+    if [[ -n "$pids" && -x "$PY" ]]; then
+        token="$(get_env AUTH_TOKEN)"
+        if [[ -n "$token" ]]; then
+            echo "── Wallet ──"
+            curl -fs --max-time 25 -H "X-API-Key: $token" \
+                 "http://127.0.0.1:${port}/api/v1/balance" 2>/dev/null \
+                | "$PY" - <<'PYEOF' || warn "could not fetch balances (service still starting?)"
+import json, sys
+from decimal import Decimal
+d = json.load(sys.stdin)
+trx, usdt = Decimal(d["trx"]), Decimal(d["usdt"])
+n = int(trx / Decimal(13))  # ~13 TRX per transfer, priced for a cold recipient
+print(f"  {d['address']}")
+print(f"  USDT {usdt:.2f} | TRX {trx:.2f} (enough for ~{n} transfers)")
+PYEOF
+        fi
+    fi
+}
+
+dispatch() {
+    local cmd="$1"; shift || true
+    case "$cmd" in
+        setup|doctor)   exec ./scripts/doctor.sh "$@" ;;
+        run)            ensure_setup; exec ./run.sh "$@" ;;
+        status)         status_cmd ;;
+        signer)         ensure_setup; exec "$PY" scripts/switch_signer.py "$@" ;;
+        card)           ensure_setup; exec "$PY" scripts/card_info.py "$@" ;;
+        provision)      ensure_setup; exec "$PY" scripts/provision_yubikeys.py "$@" ;;
+        wallet)         ensure_setup; exec "$PY" scripts/create_wallet.py "$@" ;;
+        report)         ensure_setup; exec "$PY" scripts/report.py "$@" ;;
+        settle)         ensure_setup; exec ./scripts/trigger_settlement.sh "$@" ;;
+        smoke)          exec ./scripts/smoke.sh "$@" ;;
+        help|-h|--help) usage ;;
+        *) echo "Unknown command: $cmd" >&2; echo; usage >&2; exit 1 ;;
+    esac
+}
+
+if [[ $# -eq 0 ]]; then
+    usage
+else
+    dispatch "$@"
+fi
