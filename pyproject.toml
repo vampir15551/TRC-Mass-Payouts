@@ -7,7 +7,7 @@ dependencies = [
     "fastapi==0.115.12",
     "uvicorn==0.34.2",
     "tronpy==0.5.0",
-    "python-dotenv==1.1.0",
+    "python-dotenv==1.2.2",
     "base58==2.1.1",
     # Imported directly (signers, provisioning) — pin it, don't rely on tronpy's dep.
     "coincurve==21.0.0",
